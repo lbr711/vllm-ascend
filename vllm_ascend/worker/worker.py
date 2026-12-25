@@ -282,6 +282,13 @@ class NPUWorker(GPUWorker):
             )
         vllm_config.parallel_config.enable_fault_tolerance = ft_enabled
 
+        if vllm_config.snapshot_config is not None:
+            # Worker and EngineCore receive separate config copies. Reserve the
+            # remaining port for rebuilding the worker process groups.
+            ports = self.parallel_config._snapshot_data_parallel_port_list
+            assert ports is not None and len(ports) == 2
+            ports.pop()
+
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
         else:
@@ -1128,6 +1135,15 @@ class NPUWorker(GPUWorker):
         if self.worker_sentinel is not None:
             self.worker_sentinel.init_num_local_experts()
 
+        if self.vllm_config.snapshot_config is not None:
+            from vllm_ascend.container_snapshot.model_runner_lifecycle.module_lifecycle import get_drafter_model
+            from vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory import capture_tensor_inventory
+
+            capture_tensor_inventory(self.model_runner.get_model())
+            draft_model = get_drafter_model(self.model_runner)
+            if draft_model is not None:
+                capture_tensor_inventory(draft_model)
+
         if self.vllm_config.weight_transfer_config is not None:
             from vllm.distributed.weight_transfer.factory import (
                 WeightTransferEngineFactory,
@@ -1644,6 +1660,26 @@ class NPUWorker(GPUWorker):
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
+
+    def suspend(self, model_save_path: str | None = None) -> None:
+        from vllm_ascend.container_snapshot.worker_lifecycle import suspend_worker
+
+        suspend_worker(self, model_save_path)
+
+    def device_unlock(self) -> None:
+        from vllm_ascend.container_snapshot.worker_lifecycle import unlock_worker
+
+        unlock_worker(self)
+
+    def resume(
+        self,
+        data_parallel_master_ip: str,
+        model_path: str | None = None,
+        new_engine_id: str | None = None,
+    ) -> None:
+        from vllm_ascend.container_snapshot.worker_lifecycle import resume_worker
+
+        resume_worker(self, data_parallel_master_ip, model_path, new_engine_id)
 
     def check_health(self) -> None:
         logger.debug("check_health starting for rank %s...", self.local_rank)

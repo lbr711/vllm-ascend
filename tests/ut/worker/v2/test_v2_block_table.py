@@ -78,6 +78,15 @@ def test_init_uses_upstream_positional_cp_arguments():
     assert not hasattr(tables, "kernel_block_sizes")
 
 
+def test_init_retains_independent_dcp_layout_for_restore():
+    flags = [True, False]
+    tables = _init_tables([8, 8], 2, 4, [2, 2], torch.device("cpu"), dcp_sharded=flags)
+    flags[0] = False
+    assert tables._dcp_sharded == (True, False)
+    default_tables = _init_tables([8], 2, 4, [2], torch.device("cpu"))
+    assert default_tables._dcp_sharded == (True,)
+
+
 def test_init_forwards_slot_mapping_enabled_on_newer_vllm():
     seen: dict[str, Any] = {}
 
