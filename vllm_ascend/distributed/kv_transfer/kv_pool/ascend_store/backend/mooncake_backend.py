@@ -38,6 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ge
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import QOS_KEY
 from vllm_ascend.distributed.parallel_state import get_global_rank
+from vllm_ascend.utils import is_restore
 
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
@@ -431,7 +432,7 @@ class MooncakeBackend(Backend):
         self._prefetch_conf = SsdPrefetchConf.disabled()
         self._store_was_initialized: bool | None = None
         self._registered_buffers: list[BufferDescriptor] | None = None
-        self._local_hostname = get_ip()
+        self._local_hostname = get_ip(force=True) if is_restore() else get_ip()
 
         if not self._lazy_init:
             self.store = self._setup_store()

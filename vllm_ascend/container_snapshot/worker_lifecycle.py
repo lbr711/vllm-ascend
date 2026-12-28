@@ -86,6 +86,8 @@ def suspend_worker(worker, model_save_path: str | None = None) -> None:
 
 def unlock_worker(worker) -> None:
     _call_aclrt_snapshot_api(worker, "aclrtSnapShotProcessUnlock")
+    if worker.vllm_config.snapshot_config.defer_kv_pool and has_kv_transfer_group():
+        get_kv_transfer_group().activate_deferred_kv_pool()
 
 
 def resume_worker(
@@ -255,7 +257,10 @@ def _rebuild_kv_transfer_engine(worker, local_ip: str, new_engine_id: str | None
         return
     if not has_kv_transfer_group():
         return
-    get_kv_transfer_group().rebuild_kv_transfer_endpoint(local_ip, new_engine_id)
+    connector = get_kv_transfer_group()
+    connector.rebuild_kv_transfer_endpoint(local_ip, new_engine_id)
+    if worker.vllm_config.snapshot_config.defer_kv_pool:
+        connector.activate_deferred_kv_pool()
 
 
 def _recapture_graph(worker) -> None:

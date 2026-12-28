@@ -420,6 +420,18 @@ class TestGetZmqRpcPathLookup(unittest.TestCase):
 
 
 class TestKVPoolScheduler(unittest.TestCase):
+    def test_snapshot_defers_scheduler_device_and_client_creation(self):
+        for backend in ("mooncake", "memcache"):
+            config = self._make_config(extra_config={"backend": backend})
+            config.snapshot_config = SimpleNamespace(defer_kv_pool=True)
+            factory = get_backend_class(backend).create_scheduler_client
+            scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+            factory.assert_not_called()
+            self.assertIsNone(scheduler.store_scheduler)
+            scheduler.activate_deferred_kv_pool()
+            factory.assert_called_once_with(config.parallel_config)
+            self.assertIs(scheduler.store_scheduler, factory.return_value)
+
     def test_retention_interval_comes_from_resolved_cache_config(self):
         for retention_interval in (None, 0, 4096):
             with self.subTest(retention_interval=retention_interval):

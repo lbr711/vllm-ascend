@@ -34,6 +34,7 @@ from vllm.v1.request import Request
 
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
+    defer_kv_pool,
     get_backend_class,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
@@ -246,6 +247,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler: BaseKVPoolScheduler | None = None
         self.connector_worker: BaseKVPoolWorker | None = None
         self.dspark_prefix_cache_enabled = False
+        self._pool_deferred = defer_kv_pool(vllm_config)
+        self._pending_kv_caches: dict[str, torch.Tensor] | None = None
+        if self._pool_deferred and self.backend_name not in ("mooncake", "memcache"):
+            raise ValueError(f"Deferred KV pool is not supported for {self.backend_name}")
 
         if role == KVConnectorRole.SCHEDULER:
             assert kv_cache_config is not None
@@ -259,7 +264,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 kv_cache_config,
             )
             assert self.connector_worker is not None
-            if not self.use_layerwise and vllm_config.parallel_config.rank == 0:
+            if not self._pool_deferred and not self.use_layerwise and vllm_config.parallel_config.rank == 0:
                 self.lookup_server = LookupKeyServer(self.connector_worker, vllm_config)
 
     def configure_dspark_prefix_cache(self, vllm_config: VllmConfig) -> bool:
@@ -307,7 +312,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     if client is not None:
                         client.close()
                 finally:
-                    self.connector_scheduler.store_scheduler.close()
+                    if self.connector_scheduler.store_scheduler is not None:
+                        self.connector_scheduler.store_scheduler.close()
         finally:
             if hasattr(self, "lookup_server"):
                 self.lookup_server.close()
@@ -328,6 +334,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         assert self.connector_scheduler is not None
+        if self._pool_deferred:
+            raise RuntimeError("KV pool is not active before checkpoint unlock or restore")
         return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
@@ -417,6 +425,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None
+        if self._pool_deferred:
+            # Retain the allocated views, not native registrations or stale addresses.
+            self._pending_kv_caches = kv_caches
+            return
         self.connector_worker.register_kv_caches(kv_caches)
 
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata) -> None:
@@ -671,13 +683,32 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def has_pending_push_work(self) -> bool:
         return bool(self.connector_scheduler and self.connector_scheduler.has_pending_push_work())
 
+    def activate_deferred_kv_pool(self) -> None:
+        if not self._pool_deferred:
+            return
+        if self.connector_worker is not None:
+            if self._pending_kv_caches is None:
+                raise RuntimeError("Cannot activate KV pool before KV cache allocation")
+            self.connector_worker.activate_deferred_kv_pool(self._pending_kv_caches)
+            if not self.use_layerwise and self._vllm_config.parallel_config.rank == 0:
+                self.lookup_server = LookupKeyServer(self.connector_worker, self._vllm_config)
+            self._pending_kv_caches = None
+        else:
+            assert self.connector_scheduler is not None
+            self.connector_scheduler.activate_deferred_kv_pool()
+        self._pool_deferred = False
+
     def prepare_for_snapshot_restore(self) -> None:
+        if self._pool_deferred:
+            return
         if self.connector_scheduler is not None:
             self.connector_scheduler.prepare_for_snapshot_restore()
         if self.connector_worker is not None:
             self.connector_worker.prepare_for_snapshot_restore()
 
     def rebuild_kv_transfer_endpoint(self, local_ip: str, new_engine_id: str | None = None) -> None:
+        if self._pool_deferred:
+            return
         if self.connector_scheduler is not None:
             self.connector_scheduler.rebuild_kv_transfer_endpoint(local_ip, new_engine_id)
         if self.connector_worker is not None:

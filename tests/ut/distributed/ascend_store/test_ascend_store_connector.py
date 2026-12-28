@@ -407,8 +407,31 @@ class TestAscendStoreConnector(unittest.TestCase):
                     scheduler.assert_called_once_with(config, False, cache)
                     self.assertIs(connector.connector_scheduler, scheduler.return_value)
 
+    def test_deferred_pool_uses_existing_cache_views_only_after_activation(self):
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector"
+        for backend, layerwise in product(("mooncake", "memcache"), (False, True)):
+            config = self._make_vllm_config(extra_config={"backend": backend, "use_layerwise": layerwise})
+            config.snapshot_config.defer_kv_pool = True
+            with (
+                self.subTest(backend=backend, layerwise=layerwise),
+                patch(f"{module}.create_kv_pool_worker") as factory,
+                patch(f"{module}.LookupKeyServer") as lookup,
+            ):
+                connector = AscendStoreConnector(config, KVConnectorRole.WORKER)
+                caches = {"layer": torch.zeros(1)}
+                connector.register_kv_caches(caches)
+                connector.prepare_for_snapshot_restore()
+                connector.rebuild_kv_transfer_endpoint("10.0.0.2", "engine-new")
+                self.assertEqual(factory.return_value.method_calls, [])
+                lookup.assert_not_called()
+                connector.activate_deferred_kv_pool()
+                connector.activate_deferred_kv_pool()
+                factory.return_value.activate_deferred_kv_pool.assert_called_once_with(caches)
+                self.assertEqual(lookup.call_count, int(not layerwise))
+
     def test_rebuild_kv_transfer_endpoint_delegates_to_active_role(self):
         connector = object.__new__(AscendStoreConnector)
+        connector._pool_deferred = False
         connector.connector_scheduler = MagicMock()
         connector.connector_worker = None
 

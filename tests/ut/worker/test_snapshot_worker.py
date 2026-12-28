@@ -52,7 +52,7 @@ def worker(npu_worker_cls):
             data_parallel_master_ip="1.1.1.1",
             _snapshot_data_parallel_port_list=[29502],
         ),
-        snapshot_config=object(),
+        snapshot_config=SimpleNamespace(defer_kv_pool=False),
     )
     worker.distributed_init_method = "tcp://127.0.0.1:29500"
     return worker
@@ -376,6 +376,25 @@ def test_rebuild_kv_transfer_engine_after_snapshot_restore_delegates_to_hybrid_c
         _rebuild_kv_transfer_engine(worker, "10.0.0.8", None)
 
     rebuild.assert_called_once_with("10.0.0.8", None)
+
+
+def test_deferred_pool_activates_after_unlock_or_endpoint_rebuild(worker):
+    from vllm_ascend.container_snapshot import worker_lifecycle as lifecycle
+
+    worker.vllm_config.snapshot_config.defer_kv_pool = True
+    calls = []
+    connector = SimpleNamespace(
+        activate_deferred_kv_pool=lambda: calls.append("activate"),
+        rebuild_kv_transfer_endpoint=lambda *_: calls.append("rebuild"),
+    )
+    with (
+        patch.object(lifecycle, "has_kv_transfer_group", return_value=True),
+        patch.object(lifecycle, "get_kv_transfer_group", return_value=connector),
+        patch.object(lifecycle, "_call_aclrt_snapshot_api", side_effect=lambda *_: calls.append("unlock")),
+    ):
+        lifecycle.unlock_worker(worker)
+        lifecycle._rebuild_kv_transfer_engine(worker, "10.0.0.8", "new")
+    assert calls == ["unlock", "activate", "rebuild", "activate"]
 
 
 def test_recapture_graph_clears_and_recaptures(worker):

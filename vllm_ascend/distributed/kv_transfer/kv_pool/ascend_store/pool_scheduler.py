@@ -21,6 +21,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
+    defer_kv_pool,
     resolve_backend,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
@@ -169,7 +170,8 @@ class BaseKVPoolScheduler(ABC):
 
         if backend_class is None:
             raise ValueError(f"Unsupported KV pool backend: {self.backend_name}")
-        self.store_scheduler = backend_class.create_scheduler_client(vllm_config.parallel_config)
+        self._create_client = backend_class.create_scheduler_client
+        self.store_scheduler = None if defer_kv_pool(vllm_config) else self._create_client(vllm_config.parallel_config)
 
         model_config = vllm_config.model_config
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
@@ -203,6 +205,9 @@ class BaseKVPoolScheduler(ABC):
 
     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
         return uses_hybrid_kv_cache(vllm_config.scheduler_config, kv_cache_groups)
+
+    def activate_deferred_kv_pool(self) -> None:
+        self.store_scheduler = self._create_client(self.vllm_config.parallel_config)
 
     def prepare_for_snapshot_restore(self) -> None:
         self.store_scheduler.prepare_for_snapshot_restore()
