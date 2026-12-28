@@ -2795,7 +2795,6 @@ class MooncakeConnectorWorker:
             self.kv_recv_thread.engine = None
 
         # Unregister all known regions while the old transfer engine is valid.
-        # A shared pool may already have unregistered/reset the singleton.
         if global_te.transfer_engine is old_engine and self._registered_regions is not None:
             for ptr in dict.fromkeys(self._registered_regions.ptrs):
                 ret = old_engine.unregister_memory(ptr)

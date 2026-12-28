@@ -249,6 +249,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.dspark_prefix_cache_enabled = False
         self._pool_deferred = defer_kv_pool(vllm_config)
         self._pending_kv_caches: dict[str, torch.Tensor] | None = None
+        if getattr(vllm_config, "snapshot_config", None) is not None and not self._pool_deferred:
+            raise ValueError("Container snapshots require a standalone KV pool with defer_kv_pool=true")
         if self._pool_deferred and self.backend_name not in ("mooncake", "memcache"):
             raise ValueError(f"Deferred KV pool is not supported for {self.backend_name}")
 
@@ -256,8 +258,21 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             assert kv_cache_config is not None
             self.connector_scheduler = create_kv_pool_scheduler(vllm_config, self.use_layerwise, kv_cache_config)
         else:
-            if self.backend_name.strip() == "memcache" and get_current_hardware_profile().memcache_requires_standalone:
+            if self.backend_name.strip() == "memcache" and (
+                self._pool_deferred or get_current_hardware_profile().memcache_requires_standalone
+            ):
                 validate_standalone_memcache_worker_config()
+            elif self._pool_deferred and self.backend_name == "mooncake":
+                from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import (
+                    MooncakeStoreConfig,
+                )
+
+                config = MooncakeStoreConfig.load_from_env()
+                if config.global_segment_size != 0 or config.enable_ssd_offload:
+                    raise ValueError(
+                        "Container snapshots require standalone Mooncake: set global_segment_size=0 "
+                        "and enable_ssd_offload=false in the worker config"
+                    )
             self.connector_worker = create_kv_pool_worker(
                 vllm_config,
                 self.use_layerwise,
@@ -697,19 +712,3 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             assert self.connector_scheduler is not None
             self.connector_scheduler.activate_deferred_kv_pool()
         self._pool_deferred = False
-
-    def prepare_for_snapshot_restore(self) -> None:
-        if self._pool_deferred:
-            return
-        if self.connector_scheduler is not None:
-            self.connector_scheduler.prepare_for_snapshot_restore()
-        if self.connector_worker is not None:
-            self.connector_worker.prepare_for_snapshot_restore()
-
-    def rebuild_kv_transfer_endpoint(self, local_ip: str, new_engine_id: str | None = None) -> None:
-        if self._pool_deferred:
-            return
-        if self.connector_scheduler is not None:
-            self.connector_scheduler.rebuild_kv_transfer_endpoint(local_ip, new_engine_id)
-        if self.connector_worker is not None:
-            self.connector_worker.rebuild_kv_transfer_endpoint(local_ip, new_engine_id)

@@ -209,12 +209,6 @@ class BaseKVPoolScheduler(ABC):
     def activate_deferred_kv_pool(self) -> None:
         self.store_scheduler = self._create_client(self.vllm_config.parallel_config)
 
-    def prepare_for_snapshot_restore(self) -> None:
-        self.store_scheduler.prepare_for_snapshot_restore()
-
-    def rebuild_kv_transfer_endpoint(self, local_ip: str, new_engine_id: str | None = None) -> None:
-        self.store_scheduler.reset_after_snapshot(local_ip)
-
     def _get_or_create_request_tracker(self, req_id: str) -> RequestTracker:
         tracker = self._request_trackers.get(req_id)
         if tracker is None:

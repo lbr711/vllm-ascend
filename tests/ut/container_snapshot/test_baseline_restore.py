@@ -11,7 +11,6 @@ import io
 import math
 import multiprocessing
 import os
-import runpy
 import sys
 import weakref
 from collections import deque
@@ -28,7 +27,6 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[3] / "vllm_ascend"
 HOOK = "reset_runtime_state_after_snapshot_restore"
-POOL_BUFFER = runpy.run_path(str(ROOT / "distributed/kv_transfer/kv_pool/ascend_store/buffer.py"))
 
 
 @pytest.mark.parametrize("flags", [(), (True,), (False,), (True, False)])
@@ -310,31 +308,6 @@ def test_vocab_restore_rebinds_only_active_groups(mode, exchange, reduce):
     layer.reset_runtime_state_after_snapshot_restore()
     assert layer.token_exchange_group is groups.get(exchange)
     assert layer.output_reduce_group is groups.get(reduce)
-
-
-def test_pool_restore_does_not_require_removed_gva_cache():
-    ns = {"Base": object}
-    load_nodes(
-        "distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py",
-        ["BaseKVPoolWorker"],
-        ns,
-        {"prepare_for_snapshot_restore", "rebuild_kv_transfer_endpoint"},
-    )
-    worker = ns["BaseKVPoolWorker"]()
-    worker.m_store = SimpleNamespace(prepare_for_snapshot_restore=Mock(), reset_after_snapshot=Mock())
-    assert not hasattr(worker, "_allocated_gvas")
-    for ip in ("10.0.0.1", "10.0.0.2"):
-        worker.prepare_for_snapshot_restore()
-        worker.rebuild_kv_transfer_endpoint(ip, "new-engine")
-        worker.m_store.reset_after_snapshot.assert_called_with(ip)
-    assert worker.m_store.prepare_for_snapshot_restore.call_count == 2
-    assert worker.m_store.reset_after_snapshot.call_count == 2
-    error = RuntimeError("backend restore failed")
-    worker.m_store.reset_after_snapshot.side_effect = error
-    with pytest.raises(RuntimeError) as caught:
-        worker.rebuild_kv_transfer_endpoint("10.0.0.3")
-    assert caught.value is error
-    assert not hasattr(worker, "_allocated_gvas")
 
 
 def load_nodes(path, names, namespace, methods=None):
@@ -1085,84 +1058,11 @@ def test_snapshot_kv_prepare_failure_does_not_create_transport(failure):
     transfer_engine_manager.get_transfer_engine.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["shared", "independent", "fabric", "dict"])
-@pytest.mark.parametrize("lazy,initialized", [(False, True), (True, True), (True, False)])
-def test_snapshot_pool_prepare_preserves_engine_mode_and_lazy_init(mode, lazy, initialized):
-    _, transfer_engine_manager, _, _ = make_snapshot_kv_worker("normal", False)
-    config = SimpleNamespace(protocol="ascend")
-    ns = {
-        "Base": object,
-        "global_te": transfer_engine_manager,
-        "MooncakeStoreConfig": SimpleNamespace(load_from_env=lambda: config),
-        "buffer_arrays": POOL_BUFFER["buffer_arrays"],
-        "MemoryLocation": POOL_BUFFER["MemoryLocation"],
-    }
-    load_nodes(
-        "distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py",
-        ["MooncakeBackend"],
-        ns,
-        {"prepare_for_snapshot_restore", "reset_after_snapshot"},
-    )
-    pool = ns["MooncakeBackend"]()
-    pool._store_was_initialized = None
-    pool._store_initialized, pool._lazy_init = initialized, lazy
-    pool._use_fabric_mem, pool._use_store_independent_te = mode == "fabric", mode == "independent"
-    pool._prefetch_conf = SimpleNamespace(use_dict_setup=mode == "dict")
-    pool._registered_buffers = [POOL_BUFFER["BufferDescriptor"](address=4096, size_bytes=8192)] if initialized else None
-    pool.store = object() if initialized else None
-    pool._setup_store, pool.register_buffer = Mock(), Mock()
-    pool.prepare_for_snapshot_restore()
-    assert pool.store is None
-    assert transfer_engine_manager.reset.call_count == int(mode == "shared")
-    pool._setup_store.assert_not_called()
-    # A P2P sibling may now create the replacement singleton, even on the same IP.
-    replacement = transfer_engine_manager.get_transfer_engine("old-ip", None)
-    pool.reset_after_snapshot("old-ip")
-    assert transfer_engine_manager.transfer_engine is replacement
-    assert transfer_engine_manager.reset.call_count == int(mode == "shared")
-    assert pool._setup_store.call_count == int(initialized or not lazy)
-    assert pool.register_buffer.call_count == int(initialized)
-    assert pool._store_was_initialized is None
-
-
 @pytest.mark.parametrize("pool_first", [False, True])
-def test_snapshot_multi_connector_releases_shared_engine_then_reuses_replacement(pool_first):
-    worker, transfer_engine_manager, _, peer = make_snapshot_kv_worker("normal", False)
+def test_snapshot_multi_connector_rebuilds_p2p_with_deferred_pool(pool_first):
+    worker, manager, _, peer = make_snapshot_kv_worker("normal", False)
     old_engine = weakref.ref(worker.engine)
-    unregister = worker.engine.unregister_memory
-    config = SimpleNamespace(protocol="ascend")
-    ns = {
-        "Base": object,
-        "global_te": transfer_engine_manager,
-        "MooncakeStoreConfig": SimpleNamespace(load_from_env=lambda: config),
-        "buffer_arrays": POOL_BUFFER["buffer_arrays"],
-        "MemoryLocation": POOL_BUFFER["MemoryLocation"],
-    }
-    load_nodes(
-        "distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py",
-        ["MooncakeBackend"],
-        ns,
-        {"prepare_for_snapshot_restore", "reset_after_snapshot", "register_buffer"},
-    )
-    pool = ns["MooncakeBackend"]()
-    pool._store_was_initialized = None
-    pool._store_initialized = True
-    pool._lazy_init = pool._use_fabric_mem = pool._use_store_independent_te = False
-    pool._prefetch_conf = SimpleNamespace(use_dict_setup=False)
-    pool._registered_buffers = [POOL_BUFFER["BufferDescriptor"](address=4096, size_bytes=8192)]
-    pool.store = SimpleNamespace(engine=worker.engine)
-    pool._setup_store = lambda: SimpleNamespace(
-        engine=transfer_engine_manager.get_transfer_engine(pool._local_hostname, None)
-    )
-
-    class PoolConnector:
-        def prepare_for_snapshot_restore(self):
-            pool.prepare_for_snapshot_restore()
-
-        def rebuild_kv_transfer_endpoint(self, local_ip, new_engine_id):
-            pool.reset_after_snapshot(local_ip)
-
-    ns = {"Base": object, "AscendStoreConnector": PoolConnector}
+    ns = {"Base": object}
     load_nodes(
         "distributed/kv_transfer/ascend_multi_connector.py",
         ["AscendMultiConnector"],
@@ -1170,19 +1070,15 @@ def test_snapshot_multi_connector_releases_shared_engine_then_reuses_replacement
         {"prepare_for_snapshot_restore", "rebuild_kv_transfer_endpoint"},
     )
     connector = ns["AscendMultiConnector"]()
-    connector._connectors = [PoolConnector(), worker] if pool_first else [worker, PoolConnector()]
+    pool = Mock()
+    connector._connectors = [pool, worker] if pool_first else [worker, pool]
     connector.prepare_for_snapshot_restore()
-    unregister.assert_called_once_with(4096)  # shared regions must not be unregistered twice
-    del unregister  # Mock bound-method ownership must not hold the old engine alive
-    import gc
-
-    gc.collect()
     assert old_engine() is None
-    transfer_engine_manager.get_transfer_engine.assert_not_called()
-    resets = transfer_engine_manager.reset.call_count
-    connector.rebuild_kv_transfer_endpoint("old-ip", "new-id")
-    assert transfer_engine_manager.reset.call_count == resets
-    assert worker.engine is transfer_engine_manager.transfer_engine is pool.store.engine is peer.engine
+    manager.get_transfer_engine.assert_not_called()
+    connector.rebuild_kv_transfer_endpoint("new-ip", "new-id")
+    manager.reset.assert_called_once()
+    assert worker.engine is manager.transfer_engine is peer.engine
+    pool.activate_deferred_kv_pool.assert_not_called()
 
 
 @pytest.mark.parametrize("legacy", [False, True])

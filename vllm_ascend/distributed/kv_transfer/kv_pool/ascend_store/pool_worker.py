@@ -528,12 +528,6 @@ class BaseKVPoolWorker(ABC):
         self.m_store.ensure_initialized()
         self.register_kv_caches(kv_caches)
 
-    def prepare_for_snapshot_restore(self) -> None:
-        self.m_store.prepare_for_snapshot_restore()
-
-    def rebuild_kv_transfer_endpoint(self, local_ip: str, new_engine_id: str | None = None) -> None:
-        self.m_store.reset_after_snapshot(local_ip)
-
     def _stop_transfer_threads(self) -> None:
         threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
         for thread in threads:

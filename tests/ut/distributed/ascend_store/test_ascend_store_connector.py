@@ -361,6 +361,7 @@ class TestAscendStoreConnector(unittest.TestCase):
 
     def _make_vllm_config(self, kv_role="kv_producer", extra_config=None):
         config = MagicMock()
+        config.snapshot_config = None
         config.kv_transfer_config.kv_role = kv_role
         config.kv_transfer_config.kv_connector = "AscendStoreConnector"
         config.kv_transfer_config.kv_connector_extra_config = extra_config or {}
@@ -411,17 +412,22 @@ class TestAscendStoreConnector(unittest.TestCase):
         module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector"
         for backend, layerwise in product(("mooncake", "memcache"), (False, True)):
             config = self._make_vllm_config(extra_config={"backend": backend, "use_layerwise": layerwise})
-            config.snapshot_config.defer_kv_pool = True
+            config.snapshot_config = types.SimpleNamespace(defer_kv_pool=True)
+            store_config = types.SimpleNamespace(global_segment_size=0, enable_ssd_offload=False)
             with (
                 self.subTest(backend=backend, layerwise=layerwise),
+                patch(f"{module}.validate_standalone_memcache_worker_config"),
+                patch(
+                    "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend."
+                    "MooncakeStoreConfig.load_from_env",
+                    return_value=store_config,
+                ),
                 patch(f"{module}.create_kv_pool_worker") as factory,
                 patch(f"{module}.LookupKeyServer") as lookup,
             ):
                 connector = AscendStoreConnector(config, KVConnectorRole.WORKER)
                 caches = {"layer": torch.zeros(1)}
                 connector.register_kv_caches(caches)
-                connector.prepare_for_snapshot_restore()
-                connector.rebuild_kv_transfer_endpoint("10.0.0.2", "engine-new")
                 self.assertEqual(factory.return_value.method_calls, [])
                 lookup.assert_not_called()
                 connector.activate_deferred_kv_pool()
@@ -429,15 +435,39 @@ class TestAscendStoreConnector(unittest.TestCase):
                 factory.return_value.activate_deferred_kv_pool.assert_called_once_with(caches)
                 self.assertEqual(lookup.call_count, int(not layerwise))
 
-    def test_rebuild_kv_transfer_endpoint_delegates_to_active_role(self):
-        connector = object.__new__(AscendStoreConnector)
-        connector._pool_deferred = False
-        connector.connector_scheduler = MagicMock()
-        connector.connector_worker = None
+    def test_snapshot_rejects_non_deferred_pool(self):
+        config = self._make_vllm_config()
+        config.snapshot_config = types.SimpleNamespace(defer_kv_pool=False)
+        for role in (KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER):
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "defer_kv_pool"):
+                AscendStoreConnector(config, role, MagicMock())
 
-        connector.rebuild_kv_transfer_endpoint("10.0.0.2", "engine-new")
+    def test_snapshot_rejects_memcache_worker_storage(self):
+        config = self._make_vllm_config(extra_config={"backend": "memcache"})
+        config.snapshot_config = types.SimpleNamespace(defer_kv_pool=True)
+        with TemporaryDirectory() as tmp_path:
+            local_config = Path(tmp_path) / "mmc-local.conf"
+            local_config.write_text("ock.mmc.local_service.dram.size = 1GB\n", encoding="utf-8")
+            with (
+                patch.dict("os.environ", {"MMC_LOCAL_CONFIG_PATH": str(local_config)}),
+                self.assertRaisesRegex(ValueError, "standalone MemCache.*dram.size"),
+            ):
+                AscendStoreConnector(config, KVConnectorRole.WORKER)
 
-        connector.connector_scheduler.rebuild_kv_transfer_endpoint.assert_called_once_with("10.0.0.2", "engine-new")
+    def test_snapshot_rejects_mooncake_worker_storage(self):
+        config = self._make_vllm_config()
+        config.snapshot_config = types.SimpleNamespace(defer_kv_pool=True)
+        for size, ssd in ((1024, False), (0, True)):
+            with (
+                self.subTest(size=size, ssd=ssd),
+                patch(
+                    "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend."
+                    "MooncakeStoreConfig.load_from_env",
+                    return_value=types.SimpleNamespace(global_segment_size=size, enable_ssd_offload=ssd),
+                ),
+                self.assertRaisesRegex(ValueError, "standalone Mooncake"),
+            ):
+                AscendStoreConnector(config, KVConnectorRole.WORKER)
 
     def test_pp_handshake_metadata_is_ignored(self):
         connector = AscendStoreConnector.__new__(AscendStoreConnector)
@@ -941,6 +971,7 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
             patch.object(self.connector_mod, "LookupKeyServer") as _mock_lookup_cls,
         ):
             config = MagicMock()
+            config.snapshot_config = None
             config.kv_transfer_config.kv_role = "kv_producer"
             config.kv_transfer_config.kv_connector = "AscendStoreConnector"
             config.kv_transfer_config.kv_connector_extra_config = {"use_layerwise": True}
@@ -975,6 +1006,7 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
             patch.object(self.connector_mod, "LookupKeyServer"),
         ):
             config = MagicMock()
+            config.snapshot_config = None
             config.kv_transfer_config.kv_role = "kv_consumer"
             config.kv_transfer_config.kv_connector = "AscendStoreConnector"
             config.kv_transfer_config.kv_connector_extra_config = {"use_layerwise": True}
@@ -1060,6 +1092,7 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
             patch.object(self.connector_mod, "LookupKeyServer"),
         ):
             config = MagicMock()
+            config.snapshot_config = None
             config.kv_transfer_config.kv_role = "kv_consumer"
             config.kv_transfer_config.kv_connector = "AscendStoreConnector"
             config.kv_transfer_config.kv_connector_extra_config = {"use_layerwise": True}
@@ -1085,6 +1118,7 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
             patch.object(self.connector_mod, "LookupKeyServer"),
         ):
             config = MagicMock()
+            config.snapshot_config = None
             config.kv_transfer_config.kv_role = "kv_consumer"
             config.kv_transfer_config.kv_connector = "AscendStoreConnector"
             config.kv_transfer_config.kv_connector_extra_config = {"use_layerwise": False}
