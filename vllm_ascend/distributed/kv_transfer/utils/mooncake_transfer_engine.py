@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import inspect
 import threading
 from collections.abc import Callable
@@ -186,6 +187,27 @@ class GlobalTE:
             ret = self.transfer_engine.disconnect_all_peers()
             if ret != 0:
                 raise RuntimeError(f"Mooncake peer disconnection failed with ret_value: {ret}")
+
+    def reset(self):
+        """Drop the cached transfer engine after its memory is unregistered."""
+        with self.transfer_engine_lock, self.register_buffer_lock:
+            old_engine = self.transfer_engine
+            if old_engine is None:
+                return
+            self.transfer_engine = None
+            self.registered_buffers.clear()
+            self._unregistered_ptrs.clear()
+            self.supports_write_arrays = False
+            self.supports_read_arrays = False
+
+        # TransferEngine has no close/finalize API. Drop its last Python
+        # reference and trigger destruction before creating a replacement.
+        del old_engine
+        gc.collect()
+        # Only a successfully initialized engine can be retired and rebuilt.
+        # A failed native initialization still requires a process restart.
+        with self.transfer_engine_lock:
+            self._initialization_attempted = False
 
 
 global_te = GlobalTE()

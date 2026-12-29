@@ -87,6 +87,12 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         assert vllm_config.kv_transfer_config is not None
         assert vllm_config.kv_transfer_config.engine_id is not None
 
+        # Push, sparse offload and MemFabric own different threads and registrations.
+        if vllm_config.snapshot_config is not None and (
+            type(self) is not MooncakePullConnector or _uses_memfabric(vllm_config.kv_transfer_config)
+        ):
+            raise NotImplementedError("Mooncake V2 snapshot requires standard Pull with the Mooncake transport")
+
         self.engine_id: EngineId = vllm_config.kv_transfer_config.engine_id
         self.kv_cache_config = kv_cache_config
         self.kv_transfer_config = vllm_config.kv_transfer_config
@@ -261,6 +267,23 @@ class MooncakePullConnector(MooncakeBaseConnector):
             self.connector_worker = self._create_worker(vllm_config, kv_cache_config)
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
+
+    def prepare_for_snapshot_restore(self) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.prepare_for_snapshot_restore()
+        if self.connector_worker is not None:
+            self.connector_worker.prepare_for_snapshot_restore()
+        self.clear_connector_metadata()
+
+    def rebuild_kv_transfer_endpoint(self, local_ip: str, new_engine_id: str | None = None) -> None:
+        if new_engine_id is not None:
+            self.engine_id = new_engine_id
+            self.kv_transfer_config.engine_id = new_engine_id
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.rebuild_kv_transfer_endpoint(local_ip, new_engine_id)
+        if self.connector_worker is not None:
+            self.connector_worker.rebuild_kv_transfer_endpoint(local_ip, new_engine_id)
+        self.clear_connector_metadata()
 
     def _create_scheduler(
         self, vllm_config: VllmConfig, kv_cache_config: "KVCacheConfig"

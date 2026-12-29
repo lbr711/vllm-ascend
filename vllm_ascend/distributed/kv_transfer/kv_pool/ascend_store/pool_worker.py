@@ -33,6 +33,7 @@ from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
+    defer_kv_pool,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT, BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
@@ -123,7 +124,9 @@ class BaseKVPoolWorker(ABC):
         self._group_pp_ranks = self._collect_group_pp_ranks()
         self._init_key_head_config(model_config)
         self._init_metadata(model_config, vllm_config, extra_config)
-        self._init_backend(parallel_config, extra_config)
+        self.m_store = None
+        if not defer_kv_pool(vllm_config):
+            self._init_backend(parallel_config, extra_config)
         self._init_kv_events(vllm_config)
         self._previous_save_batch: KVCacheStoreBatch | None = None
         self.physical_layer_to_group_layers: dict[int, list[tuple[int, int]]] = {}
@@ -454,6 +457,12 @@ class BaseKVPoolWorker(ABC):
         if kv_event_config and kv_event_config.enable_kv_cache_events:
             self.enable_kv_events = True
 
+    def activate_deferred_kv_pool(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        config = self.vllm_config
+        self._init_backend(config.parallel_config, config.kv_transfer_config.kv_connector_extra_config)
+        self.m_store.ensure_initialized()
+        self.register_kv_caches(kv_caches)
+
     def _stop_transfer_threads(self) -> None:
         threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
         for thread in threads:
@@ -466,7 +475,8 @@ class BaseKVPoolWorker(ABC):
         if self._closed:
             return
         self._stop_transfer_threads()
-        self.m_store.close()
+        if self.m_store is not None:
+            self.m_store.close()
         self._closed = True
 
     def _build_cache_coordinator(self) -> AscendStoreCoordinator | None:

@@ -22,6 +22,12 @@ KV Cache supports the following three external storage backends, choose the stor
 
 **Common**
 
+Container snapshots require standalone Mooncake or Memcache and `defer_kv_pool=true` in
+`--snapshot-config`. Workers must contribute no pool capacity: for Mooncake set
+`global_segment_size=0` and `enable_ssd_offload=false`; for Memcache set DRAM and
+HBM sizes to zero and disable SSD storage. Start the standalone provider outside
+the checkpoint before activating clients on unlock or resume.
+
 | Category | Constraints |
 | :--- | :--- |
 | Hardware | Supported hardware A2/A3/950PR&950DT Products. |

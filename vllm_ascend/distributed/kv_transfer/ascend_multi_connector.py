@@ -352,6 +352,15 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             if callable(hook):
                 hook(layer_name)
 
+    def prepare_for_snapshot_restore(self) -> None:
+        for connector in self._connectors:
+            connector.prepare_for_snapshot_restore()
+
+    def rebuild_kv_transfer_endpoint(self, local_ip: str, new_engine_id: str | None = None) -> None:
+        self.prepare_for_snapshot_restore()
+        for connector in self._connectors:
+            connector.rebuild_kv_transfer_endpoint(local_ip, new_engine_id)
+
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         chosen_connector = self._requests_to_connector.get(request.request_id, -1)
         empty_blocks = blocks.new_empty()

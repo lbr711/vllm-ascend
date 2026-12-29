@@ -1776,6 +1776,19 @@ class TestKVPoolWorkerInit(unittest.TestCase):
         self.assertFalse(worker.use_mla)
         self.assertEqual(worker.tp_rank, 0)
 
+        config.snapshot_config.defer_kv_pool = True
+        factory = mock_backend.MooncakeBackend
+        factory.reset_mock()
+        deferred = KVPoolWorker(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        factory.assert_not_called()
+        self.assertIsNone(deferred.m_store)
+        caches = {"layer": torch.zeros(1)}
+        with patch.object(deferred, "register_kv_caches") as register:
+            deferred.activate_deferred_kv_pool(caches)
+        factory.assert_called_once()
+        factory.return_value.ensure_initialized.assert_called_once_with()
+        register.assert_called_once_with(caches)
+
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
     @patch(
         "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"

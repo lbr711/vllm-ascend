@@ -36,6 +36,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import get_global_rank
+from vllm_ascend.utils import is_restore
 
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
@@ -436,6 +437,7 @@ class MooncakeBackend(Backend):
         self._store_initialized = False
         self._store_init_lock = threading.Lock()
         self._prefetch_conf = SsdPrefetchConf.disabled()
+        self._local_hostname = get_ip(force=True) if is_restore() else get_ip()
 
         if not self._lazy_init:
             self.store = self._setup_store()
@@ -465,7 +467,7 @@ class MooncakeBackend(Backend):
 
         self.set_device()
         store = MooncakeDistributedStore()
-        local_hostname = get_ip()
+        local_hostname = self._local_hostname
         # Resolve prefetch once; everything below reads self._prefetch_conf.
         self._prefetch_conf = _resolve_ssd_prefetch(self.config, self._contribute_memory)
         # Scheduler-only clients must not register SSD storage with Mooncake,
@@ -640,7 +642,7 @@ class MooncakeBackend(Backend):
                         ret,
                     )
         elif not self._use_fabric_mem:
-            local_hostname = get_ip()
+            local_hostname = self._local_hostname
             global_te.get_transfer_engine(local_hostname, device_name=None)
             global_te.register_buffer(ptrs, sizes)
 

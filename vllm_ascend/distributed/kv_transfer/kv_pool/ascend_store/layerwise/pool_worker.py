@@ -482,7 +482,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     logger.error("AscendStore shutdown lease cleanup returned %s", result)
                 self._step_load_keys.clear()
         finally:
-            self.m_store.close()
+            if self.m_store is not None:
+                self.m_store.close()
         self._closed = True
 
     def set_external_slot_release_waiter(self, waiter: Callable[[int], None]) -> bool:

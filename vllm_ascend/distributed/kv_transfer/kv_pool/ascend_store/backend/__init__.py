@@ -34,6 +34,11 @@ backend_map: dict[str, dict[str, str]] = {
 }
 
 
+def defer_kv_pool(vllm_config: Any) -> bool:
+    snapshot = getattr(vllm_config, "snapshot_config", None)
+    return snapshot is not None and snapshot.defer_kv_pool is True
+
+
 def get_backend_class(backend_name: str) -> type[Any] | None:
     """Resolve a backend without constructing its store client."""
     return _load_backend_class(backend_name.strip().lower())

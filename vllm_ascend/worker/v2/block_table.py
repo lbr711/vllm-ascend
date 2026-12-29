@@ -64,6 +64,9 @@ class AscendBlockTables(BlockTables):
             slot_mapping_enabled=slot_mapping_enabled,
             **super_kwargs,
         )
+        # Keep a host copy: this runner-owned layout constant is not in the
+        # model checkpoint, and its device contents must be restored in place.
+        self._dcp_sharded = tuple(dcp_sharded) if dcp_sharded is not None else (True,) * len(block_sizes)
         self._triton_block_size = 1024
         if block_sizes:
             min_block_size = min(block_sizes)

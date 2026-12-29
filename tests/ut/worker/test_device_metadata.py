@@ -107,6 +107,30 @@ def _tasks(calls: list[tuple]) -> tuple[DeviceMetadataTask, ...]:
     )
 
 
+def test_snapshot_reset_retires_pending_metadata_before_recapture(executor_env):
+    _, calls, _ = executor_env
+    target = device_metadata.TargetDeviceMetadata()
+    executor = target.executor
+    target._tasks = _tasks(calls)
+    target.begin_forward()
+    executor.wait(DeviceMetadataStage.COMPRESSOR, 1)
+    ready = executor._stage_ready.copy()
+    target._failed = True
+
+    for _ in range(2):
+        target.reset_after_recovery()
+        assert not target._failed and not target._tasks
+        assert not executor.submission_in_flight and not executor._waited_stages
+        assert target.executor is executor and executor._stage_ready == ready
+
+    with target.build([], full_graph=True):
+        pass
+    target._tasks = _tasks(calls)
+    target.begin_forward()
+    target.finish()
+    assert calls.count(("task", "compressor")) == 2
+
+
 def test_submission_identity_is_shared_only_within_one_submit(executor_env):
     executor, _, _ = executor_env
     identities = []

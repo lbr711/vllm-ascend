@@ -499,6 +499,29 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         self._reqs_recv_info.clear()
         self._validated_producer_leases.clear()
 
+    def prepare_for_snapshot_restore(self) -> None:
+        self.shutdown()
+        self._heartbeat_thread = self._sending_thread = self._recving_thread = None
+
+    def rebuild_kv_transfer_endpoint(self, local_ip: str, new_engine_id: str | None = None) -> None:
+        self.prepare_for_snapshot_restore()
+        if new_engine_id is not None:
+            self.engine_id = new_engine_id
+            self.kv_transfer_config.engine_id = new_engine_id
+        self.local_ip = self.side_channel_host = local_ip
+        self.side_channel_port = (
+            self.kv_transfer_config.kv_port + self.max_device_id + self.vllm_config.parallel_config.data_parallel_index
+        )
+        # P starts its listener only after EngineCore gathers fresh worker metadata.
+        if self.kv_transfer_config.is_kv_consumer:
+            ready = threading.Event()
+            self._recving_thread = MooncakeSchedulerRecvingThread(ready)
+            self._recving_thread.start()
+            if not ready.wait(timeout=10) or not self._recving_thread.is_alive():
+                raise RuntimeError("[snapshot] Mooncake scheduler receiving thread failed to start")
+            self._heartbeat_thread = MooncakeHeartbeatThread(self._kv_lease_duration // 6)
+            self._heartbeat_thread.start()
+
     def set_xfer_handshake_metadata_from_workers(
         self,
         metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata],

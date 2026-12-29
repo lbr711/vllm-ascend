@@ -492,6 +492,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
         contribute_memory: bool = True,
     ) -> MooncakeBackend:
         backend = MooncakeBackend.__new__(MooncakeBackend)
+        backend._local_hostname = "10.0.0.7"
         backend.device_id = 0
         backend.parallel_config = MagicMock()
         backend.config = config
@@ -512,7 +513,6 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                 return_value=store,
                 create=True,
             ),
-            patch(f"{self._MODULE_PATH}.get_ip", return_value="10.0.0.7"),
             patch(f"{self._MODULE_PATH}.global_te") as mock_global_te,
             patch(f"{self._MODULE_PATH}.get_global_rank", return_value=global_rank),
             patch(
@@ -624,6 +624,17 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                 self.assertIs(result, store)
                 self.assertNotIn("tenant_id", store.setup.call_args.kwargs)
                 set_device.assert_called_once_with(3)
+
+    def test_restored_client_bypasses_checkpoint_host_ip(self):
+        with (
+            patch.object(MooncakeStoreConfig, "load_from_env", return_value=_make_mooncake_store_config()),
+            patch.object(MooncakeBackend, "_setup_store"),
+            patch.object(mooncake_module, "is_restore", return_value=True),
+            patch.object(mooncake_module, "get_ip", return_value="10.0.0.8") as resolve,
+        ):
+            backend = MooncakeBackend(MagicMock())
+        resolve.assert_called_once_with(force=True)
+        self.assertEqual(backend._local_hostname, "10.0.0.8")
 
     def test_init_preserves_configured_engine_selection(self):
         config = _make_mooncake_store_config()
@@ -876,6 +887,7 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             patch.object(MooncakeBackend, "__init__", lambda self, pc: None),
         ):
             backend = MooncakeBackend.__new__(MooncakeBackend)
+            backend._local_hostname = "127.0.0.1"
             backend.device_id = 0
             backend.store = MagicMock()
             backend.config = MagicMock()
@@ -1014,13 +1026,9 @@ class TestMooncakeBackendMethods(unittest.TestCase):
 
     def test_register_buffer(self):
         b = self._make_backend()
-        with (
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.global_te"
-            ) as mock_te,
-            patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.get_ip"),
-        ):
+        with patch.object(mooncake_module, "global_te") as mock_te:
             b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
+            mock_te.get_transfer_engine.assert_called_once_with("127.0.0.1", device_name=None)
             mock_te.register_buffer.assert_called_once()
 
     def test_layerwise_put_start_passes_replicate_config(self):
@@ -1098,10 +1106,6 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             patch(
                 "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.global_te"
             ) as mock_te,
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.get_ip",
-                return_value="127.0.0.1",
-            ),
         ):
             mock_store = mock_store_cls.return_value
             mock_store.setup.return_value = 0
