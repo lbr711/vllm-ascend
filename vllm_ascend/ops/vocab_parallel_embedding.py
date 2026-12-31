@@ -298,7 +298,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
 
         self.update_param_tp_status()
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def rebind_parallel_groups(self) -> None:
         """Reconnect vocabulary collectives to the rebuilt process groups."""
         if self.parallel_mode == VocabParallelMode.PCP_X_TP and self.token_exchange_group is not None:
             self.token_exchange_group = get_pcp_group()
@@ -463,7 +463,7 @@ class AscendParallelLMHead(ParallelLMHead):
     """
     Register ParallelLMHead as a custom op for Ascend."""
 
-    reset_runtime_state_after_snapshot_restore = AscendVocabParallelEmbedding.reset_runtime_state_after_snapshot_restore
+    rebind_parallel_groups = AscendVocabParallelEmbedding.rebind_parallel_groups
 
     def __init__(
         self,

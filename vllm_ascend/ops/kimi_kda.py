@@ -407,7 +407,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
         self.conv1d.quant_method.process_weights_after_loading = process_weights_and_pack
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def rebind_parallel_groups(self) -> None:
         if self.pcp_group is not None:
             self.pcp_group = get_pcp_group()
         if self.qkv_layout is None:

@@ -22,7 +22,7 @@ def test_shared_pool_rebinds_before_capture(rank):
         "offload": SimpleNamespace(uninitialize=lambda: events.append("release")),
         "empty_aligned_int8_cpu_tensors": lambda sizes: [torch.empty(n, dtype=torch.int8) for n in sizes],
     }
-    load_nodes(MANAGER, ["SparseKVOffloadManager"], ns, {HOOK, "_bind_copy_sfa_bases"})
+    load_nodes(MANAGER, ["SparseKVOffloadManager"], ns, {"rebuild_host_pool", "_bind_copy_sfa_bases"})
     manager = ns["SparseKVOffloadManager"]()
     manager.tp_rank = rank
     manager.max_num_reqs = 2
@@ -47,7 +47,7 @@ def test_shared_pool_rebinds_before_capture(rank):
         group = SimpleNamespace(barrier=lambda: events.append("barrier"))
         ns["get_tp_group"] = Mock(return_value=group)
         old = [t.detach() for t in (manager.k_caches_cpu[0], manager.v_caches_cpu[0])]
-        manager.reset_runtime_state_after_snapshot_restore()
+        manager.rebuild_host_pool()
         assert manager.tp_group is group
         assert events == ["barrier", "release", "barrier", "init", "bind"]
         events.clear()
@@ -76,7 +76,7 @@ def test_warmed_selection_tables_rebind_membership_and_reset_owners():
         ns["get_sparse_kv_offload_manager"] = Mock(
             return_value=SimpleNamespace(fused_overlap_membership_map=membership)
         )
-        impl.reset_runtime_state_after_snapshot_restore()
+        impl.reset_inference_state()
         assert impl.selection_membership_map is membership
         assert impl.selection_kv_block_table is table
         assert table.flatten().tolist() == list(range(6))

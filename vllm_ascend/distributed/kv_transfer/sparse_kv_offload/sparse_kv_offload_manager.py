@@ -608,7 +608,7 @@ class SparseKVOffloadManager:
         self._d2h_init_state()
         self.tp_group.barrier()
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def rebuild_host_pool(self) -> None:
         """Recreate the idle SHARED pool after transport deregistration, before recapture."""
         self.tp_group = get_tp_group()
         # Peers must finish deregistering the old segments before TP0 releases them.

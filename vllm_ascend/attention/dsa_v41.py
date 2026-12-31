@@ -1034,7 +1034,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._device_metadata_tasks = ()
         return tasks
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def reset_inference_state(self) -> None:
         """Clear request metadata while preserving feature configuration."""
         self._slot_mapping.fill_(-1)
         self._slot_mapping_2d.fill_(-1)
@@ -1065,7 +1065,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._c2_source_cos.fill_(1)
         self._device_metadata_tasks = ()
 
-    def restore_constants_after_snapshot_restore(self) -> None:
+    def refresh_constants(self) -> None:
         # Global RoPE tables are rebuilt before metadata builders are reset.
         self.prepare_source_rope()
 

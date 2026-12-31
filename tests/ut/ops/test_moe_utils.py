@@ -14,7 +14,7 @@ from vllm_ascend.ops.fused_moe.moe_utils import (
     _prepare_dequant_swiglu_weight_scale,
     cumsum_group_list,
     load_cann_mega_moe_ops,
-    reset_moe_padding_cache_after_snapshot_restore,
+    reset_moe_padding_cache,
     select_mega_moe_activation_kwargs,
 )
 from vllm_ascend.quantization.quant_type import QuantType
@@ -23,7 +23,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 class TestSnapshotPaddingCache(unittest.TestCase):
     def test_restore_empty_cache(self):
         with patch("vllm_ascend.ops.fused_moe.moe_utils._PAD_ZERO_BLOCKS", {}) as cache:
-            reset_moe_padding_cache_after_snapshot_restore()
+            reset_moe_padding_cache()
             self.assertEqual(cache, {})
 
     def test_restore_preserves_storage_and_zero_padding(self):
@@ -42,7 +42,7 @@ class TestSnapshotPaddingCache(unittest.TestCase):
                     block.fill_(7)
 
             for _ in range(2):
-                reset_moe_padding_cache_after_snapshot_restore()
+                reset_moe_padding_cache()
                 self.assertEqual(cache.keys(), blocks.keys())
                 for key, block in cache.items():
                     self.assertIs(block, blocks[key])

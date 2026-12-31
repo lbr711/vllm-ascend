@@ -578,7 +578,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             external_flashmla=flash,
         )
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def reset_inference_state(self) -> None:
         self.chunk_seq_lens = None
         self.cu_seq_lens_cpu = None
         self.num_chunks = None
@@ -1514,13 +1514,11 @@ class AscendMLAImpl(MLAAttentionImpl):
         if supports_strided_mla_cache(config, attn_module, cache_spec):
             self._prepare_prolog_v3_weights()
 
-    def restore_lazy_tensors_after_snapshot_restore(
-        self, act_dtype: torch.dtype, *, restored_tensor_ids: set[int] | frozenset[int] = frozenset()
-    ) -> None:
+    def refresh_lazy_tensors(self, *, skip_tensor_ids: set[int] | frozenset[int] = frozenset()) -> None:
         current = getattr(self, "_prolog_v3_weights", None)
         if current is None:
             return
-        if all(id(value) in restored_tensor_ids for value in current.values() if isinstance(value, torch.Tensor)):
+        if all(id(value) in skip_tensor_ids for value in current.values() if isinstance(value, torch.Tensor)):
             return
         # Retained source projections have been restored before this hook.
         self._refresh_prolog_v3_weights()

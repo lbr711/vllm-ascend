@@ -528,8 +528,11 @@ class AscendDSAPCPImpl(AscendDSAImpl):
     o_proj_full_pools: ClassVar[dict[Any, torch.Tensor]] = {}
     o_proj_weight_switch_pool_key = "dsa_pcp_o_proj"
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
-        self._parallel_o_proj.reset_runtime_state_after_snapshot_restore(group=get_pcp_group(), tp_group=get_tp_group())
+    def rebind_parallel_groups(self) -> None:
+        self._parallel_o_proj.bind_parallel_groups(group=get_pcp_group(), tp_group=get_tp_group())
+
+    def reset_inference_state(self) -> None:
+        self._parallel_o_proj.reset_inference_state()
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

@@ -542,7 +542,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # op's own output and skip a hidden_size-wide copy per layer.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def rebind_parallel_groups(self) -> None:
         self.pcp_group = get_pcp_group()
         if self.projection_tp is not None:
             # KDA exchanges the projected shards directly on group.device_group.

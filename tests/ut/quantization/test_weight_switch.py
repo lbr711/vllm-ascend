@@ -58,7 +58,9 @@ def test_projection_snapshot_rebinds_groups_and_restores_copies():
         stale_work = Mock()
         state.handles.append(stale_work)
         projection.mode = OProjectionMode.FULL_WEIGHT
-        projection.reset_runtime_state_after_snapshot_restore(group=group, tp_group=tp_group)
+        projection.bind_parallel_groups(group=group, tp_group=tp_group)
+        assert projection.mode is OProjectionMode.FULL_WEIGHT and state.handles == [stale_work]
+        projection.reset_inference_state()
         assert projection.config.group is group and projection.tp_group is tp_group
         assert projection.config.shard_axis == "input"
         assert projection.mode is OProjectionMode.LOCAL_WEIGHT
@@ -92,7 +94,7 @@ def test_snapshot_rebuilds_independent_copies_in_place(gather_dim):
         with torch.no_grad():
             for name, tensor in saved.items():
                 getattr(layer, name).copy_(tensor)
-        state.rebuild_after_snapshot_restore(config)
+        state.refresh_weight_copies(config)
         torch.testing.assert_close(gather.gather_input, torch.movedim(saved["weight"], gather_dim, 0).contiguous())
         torch.testing.assert_close(repeat.full_tensor, saved["scale"].repeat(2))
         assert addresses == (gather.gather_input.data_ptr(), repeat.full_tensor.data_ptr())

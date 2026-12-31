@@ -38,7 +38,7 @@ class AttentionMaskBuilder:
         self.device = device
         self.chunked_prefill_attn_mask = None
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def reset_inference_state(self) -> None:
         self.attn_mask_cache = None
         self._seq_len_cached = 0
         self.chunked_prefill_attn_mask = None

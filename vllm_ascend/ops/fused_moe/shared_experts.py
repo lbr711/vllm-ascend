@@ -191,7 +191,7 @@ class AscendSharedExperts:
 
         self._setup_megamoe_shared_fusion()
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def rebind_parallel_groups(self) -> None:
         if self.finegrained_tp_group is not None:
             self.finegrained_tp_group = get_shared_expert_tp_group()
 

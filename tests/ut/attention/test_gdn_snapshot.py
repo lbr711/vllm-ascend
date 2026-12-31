@@ -24,7 +24,7 @@ def test_gdn_reset_invalidates_graph_and_layout_caches():
     updater._buffers = (object(),)
 
     for _ in range(2):
-        builder.reset_runtime_state_after_snapshot_restore()
+        builder.reset_inference_state()
         assert builder._decode_layout_key is None
         assert builder._decode_layout_metadata is None
         assert builder._spec_state_view is None
@@ -41,7 +41,7 @@ def test_gdn_recoverssm_reset_does_not_opt_into_aligned_index_precompute():
     builder._context = object()
     builder._ones = ones = torch.ones(2, dtype=torch.int32)
 
-    builder.reset_runtime_state_after_snapshot_restore()
+    builder.reset_inference_state()
 
     assert builder._decode_layout_metadata is None
     assert builder._context is None
@@ -57,7 +57,7 @@ def test_kda_reset_drops_commit_context_and_index_view(builder_cls):
     builder.mamba_aligned_state_indices = torch.empty(1)
     builder.recoverssm_num_accepted_tokens = ones = torch.ones(2, dtype=torch.int32)
 
-    builder.reset_runtime_state_after_snapshot_restore()
+    builder.reset_inference_state()
 
     assert builder.recoverssm_context is None
     assert builder.mamba_aligned_state_indices is None

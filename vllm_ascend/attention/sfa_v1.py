@@ -641,7 +641,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         self.reorder_batch_threshold = self.decode_threshold
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def reset_inference_state(self) -> None:
         for state in self.nope_states.values():
             state.block_table_buffer.zero_()
             if state.use_smla:
@@ -1169,14 +1169,16 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.hif8_q_scale_reciprocal = layer.hif8_q_scale_reciprocal
         self.hif8_kv_scale_reciprocal = layer.hif8_kv_scale_reciprocal
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def rebind_parallel_groups(self) -> None:
+        if self._parallel_o_proj is not None:
+            self._parallel_o_proj.bind_parallel_groups(group=get_pcp_group(), tp_group=get_tp_group())
+
+    def reset_inference_state(self) -> None:
         if self.topk_indices_buffer is not None:
             self.topk_indices_buffer.fill_(-1)
 
         if self._parallel_o_proj is not None:
-            self._parallel_o_proj.reset_runtime_state_after_snapshot_restore(
-                group=get_pcp_group(), tp_group=get_tp_group()
-            )
+            self._parallel_o_proj.reset_inference_state()
 
         if self.preprocess_type is PreprocessType.PROLOG_V3 and self.enable_sparse_sfa_c8:
             # clip_alpha is load-time state restored in place by the inventory.
@@ -1187,9 +1189,9 @@ class AscendSFAImpl(MLAAttentionImpl):
                 device=self.weight_dq.device,
             )
 
-    def restore_constants_after_snapshot_restore(self) -> None:
+    def refresh_constants(self) -> None:
         if self.turboquant is not None:
-            self.turboquant.restore_constants_after_snapshot_restore()
+            self.turboquant.refresh_constants()
 
     @staticmethod
     def _get_layer_quant_method(layer: torch.nn.Module | None):

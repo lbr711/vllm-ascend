@@ -1630,13 +1630,14 @@ def test_sfa_dcp_builder_rebuilds_replicated_view_indices_after_restore() -> Non
     assert not builder.dcp_collective_rank_order.any()
 
     with (
-        patch.object(AscendSFAMetadataBuilder, "reset_runtime_state_after_snapshot_restore") as reset_base,
+        patch.object(AscendSFAMetadataBuilder, "reset_inference_state") as reset_base,
         patch(
             "vllm_ascend.attention.context_parallel.sfa_cp.get_dcp_group",
             return_value=SimpleNamespace(ranks=[4, 0]),
         ),
     ):
-        builder.reset_runtime_state_after_snapshot_restore()
+        builder.reset_inference_state()
+        builder.refresh_constants()
 
     reset_base.assert_called_once_with()
     assert builder.arange_buffer is indices

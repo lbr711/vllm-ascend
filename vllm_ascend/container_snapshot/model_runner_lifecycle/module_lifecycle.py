@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 from vllm.logger import logger
 
+from vllm_ascend.container_snapshot import protocols
 from vllm_ascend.container_snapshot.model_runner_lifecycle.h2d_copy import copy_checkpoint_tensor
 
 
@@ -166,22 +167,27 @@ def reset_modules_runtime_state(models: Iterable[nn.Module | None]) -> int:
     for item in _iter_modules_and_impls(models):
         # Cache storage belongs to the layer; its layout belongs to the backend.
         # Dispatch once per owning layer, not once per shared implementation.
-        restore_kv_cache = getattr(getattr(item, "impl", None), "restore_kv_cache_after_snapshot_restore", None)
-        if callable(restore_kv_cache):
-            restore_kv_cache(item)
-        reset = getattr(item, "reset_runtime_state_after_snapshot_restore", None)
-        if callable(reset):
-            reset()
-            reset_count += 1
+        impl = getattr(item, "impl", None)
+        if isinstance(impl, protocols.SupportsKVCacheConstantRefresh):
+            impl.refresh_kv_cache_constants(item)
+
+        # Count an owner once even if several of its resources need refreshing.
+        updated = False
+        if isinstance(item, protocols.SupportsParallelGroupRebind):
+            item.rebind_parallel_groups()
+            updated = True
+        if isinstance(item, protocols.SupportsDevicePointerRefresh):
+            item.refresh_device_pointers()
+            updated = True
+        if isinstance(item, protocols.SupportsInferenceStateReset):
+            item.reset_inference_state()
+            updated = True
+        reset_count += updated
     return reset_count
 
 
 @torch.inference_mode()
-def restore_model_non_checkpoint_state(
-    model: nn.Module,
-    act_dtype: torch.dtype,
-    label: str,
-) -> None:
+def restore_model_non_checkpoint_state(model: nn.Module) -> None:
     """Restore model-owned constants and lazy tensors after checkpoint loading.
 
     Constants hooks also repair external cache references. Lazy tensor hooks
@@ -198,9 +204,7 @@ def restore_model_non_checkpoint_state(
 
         restored_tensor_ids.update(id(t) for t in inventory_tensors(model).values())
     for item in _iter_modules_and_impls((model,)):
-        restore_constants = getattr(item, "restore_constants_after_snapshot_restore", None)
-        if callable(restore_constants):
-            restore_constants()
-        restore_lazy = getattr(item, "restore_lazy_tensors_after_snapshot_restore", None)
-        if callable(restore_lazy):
-            restore_lazy(act_dtype, restored_tensor_ids=restored_tensor_ids)
+        if isinstance(item, protocols.SupportsConstantRefresh):
+            item.refresh_constants()
+        if isinstance(item, protocols.SupportsLazyTensorRefresh):
+            item.refresh_lazy_tensors(skip_tensor_ids=restored_tensor_ids)

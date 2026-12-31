@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -21,7 +21,7 @@ class _TopKHolder(torch.nn.Module):
         super().__init__()
         self.topk_indices_buffer = buffer
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def reset_inference_state(self) -> None:
         self.topk_indices_buffer.fill_(-1)
 
 
@@ -30,10 +30,10 @@ class _BackendSpecificReloadTarget:
         self.reloaded = False
         self.runtime_reset = False
 
-    def restore_lazy_tensors_after_snapshot_restore(self, act_dtype: torch.dtype, *, restored_tensor_ids) -> None:
+    def refresh_lazy_tensors(self, *, skip_tensor_ids=frozenset()) -> None:
         self.reloaded = True
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def reset_inference_state(self) -> None:
         self.runtime_reset = True
 
 
@@ -44,7 +44,7 @@ class _ImplHolder(torch.nn.Module):
 
 
 class _FailingReloadTarget:
-    def restore_lazy_tensors_after_snapshot_restore(self, act_dtype: torch.dtype, *, restored_tensor_ids) -> None:
+    def refresh_lazy_tensors(self, *, skip_tensor_ids=frozenset()) -> None:
         raise RuntimeError("restore failed")
 
 
@@ -97,10 +97,10 @@ def test_restore_model_runner_restores_target_and_drafter(tmp_path):
         restore_model_runner(runner, str(tmp_path))
 
     assert restore_one.call_count == 2
-    assert restore_one.call_args_list[0].args[1] is model
-    assert restore_one.call_args_list[0].args[3] == "model"
-    assert restore_one.call_args_list[1].args[1] is drafter_model
-    assert restore_one.call_args_list[1].args[3] == "drafter"
+    assert restore_one.call_args_list[0].args[0] is model
+    assert restore_one.call_args_list[0].args[2] == "model"
+    assert restore_one.call_args_list[1].args[0] is drafter_model
+    assert restore_one.call_args_list[1].args[2] == "drafter"
     restore_runtime.assert_called_once_with(runner)
 
 
@@ -112,12 +112,8 @@ def test_restore_model_runner_runtime_state_runs_all_phases():
         patch(
             "vllm_ascend.container_snapshot.model_runner_lifecycle.restore.restore_runtime_tensors"
         ) as restore_tensors,
-        patch(
-            "vllm_ascend.container_snapshot.model_runner_lifecycle.restore.reload_cos_and_sin_after_restore"
-        ) as reload_rope,
-        patch(
-            "vllm_ascend.container_snapshot.model_runner_lifecycle.restore.reset_moe_padding_cache_after_snapshot_restore"
-        ) as reset_padding,
+        patch("vllm_ascend.container_snapshot.model_runner_lifecycle.restore.rebind_rotary_caches") as reload_rope,
+        patch("vllm_ascend.container_snapshot.model_runner_lifecycle.restore.reset_moe_padding_cache") as reset_padding,
         patch(
             "vllm_ascend.container_snapshot.model_runner_lifecycle.restore._reset_v2_runner_runtime_state"
         ) as reset_runner,
@@ -155,17 +151,16 @@ def test_reset_target_and_drafter_modules_after_restore():
 def test_reload_derived_weights_uses_backend_specific_hook():
     target = _BackendSpecificReloadTarget()
 
-    restore_model_non_checkpoint_state(_ImplHolder(target), torch.bfloat16, "model")
+    restore_model_non_checkpoint_state(_ImplHolder(target))
 
     assert target.reloaded
 
 
 def test_module_lifecycle_dispatches_module_before_impl():
     calls = []
-    impl = MagicMock()
-    impl.reset_runtime_state_after_snapshot_restore.side_effect = lambda: calls.append("impl")
+    impl = SimpleNamespace(reset_inference_state=lambda: calls.append("impl"))
     module = _ImplHolder(impl)
-    module.reset_runtime_state_after_snapshot_restore = lambda: calls.append("module")
+    module.reset_inference_state = lambda: calls.append("module")
 
     reset_modules_runtime_state((module,))
 
@@ -174,8 +169,4 @@ def test_module_lifecycle_dispatches_module_before_impl():
 
 def test_reload_derived_weights_propagates_failure():
     with pytest.raises(RuntimeError, match="restore failed"):
-        restore_model_non_checkpoint_state(
-            _ImplHolder(_FailingReloadTarget()),
-            torch.bfloat16,
-            "model",
-        )
+        restore_model_non_checkpoint_state(_ImplHolder(_FailingReloadTarget()))

@@ -543,12 +543,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         )
 
     @torch.inference_mode()
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
-        # These lazy staging buffers are coupled to a native completion event.
-        # Recreate the entire set before the next asynchronous split copy.
-        self._input_splits_staging = None
-        self._output_splits_staging = None
-        self._splits_copy_done = None
+    def refresh_constants(self) -> None:
         if self.num_local_experts > 1:
             self.expert_ids_per_ep_rank.copy_(self._build_expert_ids_per_ep_rank())
 

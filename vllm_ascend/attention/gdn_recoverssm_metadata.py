@@ -109,8 +109,8 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._context: GDNRecoverSSMCommitContext | None = None
         self._capturing = False
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
-        super().reset_runtime_state_after_snapshot_restore()
+    def reset_inference_state(self) -> None:
+        super().reset_inference_state()
         self._context = None
 
     def build(

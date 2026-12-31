@@ -14,7 +14,8 @@ from vllm_ascend.models.deepseek_v41.engram.npu import (
     HostUvaBuffer,
     HostUvaBufferCleanupError,
     SharedUvaBuffer,
-    restore_host_uva_tables,
+    rebind_uva_group,
+    refresh_host_uva_pointers,
 )
 from vllm_ascend.models.host_offload import register_host_offload_owner
 from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMethod
@@ -79,8 +80,11 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             raise RuntimeError("PLE host table has been closed")
         return (self._host_table.ptrs,)
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
-        self._shared_group = restore_host_uva_tables(self._shared_group, self._host_table)
+    def rebind_parallel_groups(self) -> None:
+        self._shared_group = rebind_uva_group(self._shared_group, self._host_table)
+
+    def refresh_device_pointers(self) -> None:
+        refresh_host_uva_pointers(self._host_table)
 
     def close_host_offload(self) -> None:
         """Release after graph teardown; failed unregister remains retryable."""

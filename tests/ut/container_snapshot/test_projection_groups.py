@@ -10,7 +10,7 @@ import pytest
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 
-from tests.ut.container_snapshot.test_baseline_restore import HOOK, load_nodes
+from tests.ut.container_snapshot.test_baseline_restore import load_nodes
 
 
 @pytest.mark.parametrize("qkv,gate", [(True, True), (False, True), (True, False), (False, False)])
@@ -25,8 +25,8 @@ def test_kda_projection_groups(qkv, gate):
         "get_gproj_tp_group": lambda: tp,
         "get_pcp_group": lambda: pcp,
     }
-    load_nodes("models/glm5next/kda.py", ["Glm5NextLinearAttention"], ns, {HOOK})
-    load_nodes("ops/kimi_kda.py", ["AscendKimiK3DeltaAttention"], ns, {HOOK})
+    load_nodes("models/glm5next/kda.py", ["Glm5NextLinearAttention"], ns, {"rebind_parallel_groups"})
+    load_nodes("ops/kimi_kda.py", ["AscendKimiK3DeltaAttention"], ns, {"rebind_parallel_groups"})
     load_nodes(
         "container_snapshot/model_runner_lifecycle/module_lifecycle.py",
         ["_iter_modules_and_impls", "reset_modules_runtime_state"],
@@ -67,23 +67,23 @@ def test_dsa_gate_closure_and_shared_expert_rebind():
         "get_shared_expert_tp_group": lambda: group,
         "_make_dsa_gate_projection": lambda proj, tp, heads, dim: lambda: (tp, heads, dim),
     }
-    load_nodes("models/kimi_k3/kimi_k3.py", ["AscendKimiDSAAttention"], ns, {HOOK})
-    load_nodes("ops/fused_moe/shared_experts.py", ["AscendSharedExperts"], ns, {HOOK})
+    load_nodes("models/kimi_k3/kimi_k3.py", ["AscendKimiDSAAttention"], ns, {"rebind_parallel_groups"})
+    load_nodes("ops/fused_moe/shared_experts.py", ["AscendSharedExperts"], ns, {"rebind_parallel_groups"})
     dsa = ns["AscendKimiDSAAttention"]()
     dsa.impl = SimpleNamespace()
     dsa.num_heads, dsa.v_head_dim = 8, 128
     shared = ns["AscendSharedExperts"]()
     shared.finegrained_tp_group = None
-    getattr(dsa, HOOK)()
-    getattr(shared, HOOK)()
+    dsa.rebind_parallel_groups()
+    shared.rebind_parallel_groups()
     assert not hasattr(dsa.impl, "begin_gate")
     assert shared.finegrained_tp_group is None
     dsa.g_proj = torch.nn.Linear(2, 2)
     shared.finegrained_tp_group = object()
     for _ in range(2):
         group = object()
-        getattr(dsa, HOOK)()
-        getattr(shared, HOOK)()
+        dsa.rebind_parallel_groups()
+        shared.rebind_parallel_groups()
         assert dsa.g_proj.tp_group is shared.finegrained_tp_group is group
         assert dsa.impl.begin_gate() == (group, 8, 128)
 

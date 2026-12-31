@@ -305,9 +305,9 @@ def test_rebuild_parallel_group_after_snapshot_restore_updates_init_method(worke
     moe_config = SimpleNamespace(ep_size=2)
     dispatcher = SimpleNamespace(
         refresh_hccl_group=MagicMock(),
-        reset_runtime_state_after_snapshot_restore=MagicMock(),
+        refresh_constants=MagicMock(),
     )
-    comm_method = SimpleNamespace(moe_config=moe_config, token_dispatcher=dispatcher)
+    comm_method = SimpleNamespace(moe_config=moe_config, token_dispatcher=dispatcher, reset_inference_state=MagicMock())
 
     with (
         patch("torch.distributed.set_debug_level"),
@@ -316,7 +316,7 @@ def test_rebuild_parallel_group_after_snapshot_restore_updates_init_method(worke
         patch("vllm_ascend.container_snapshot.worker_lifecycle.set_current_vllm_config") as mock_ctx,
         patch.dict(
             "vllm_ascend.ops.fused_moe.moe_comm_method._MoECommMethods",
-            {"fused_mc2": comm_method},
+            {"all2allv": comm_method},
             clear=True,
         ),
         patch("vllm_ascend.container_snapshot.worker_lifecycle.get_tp_group", return_value=tp_group),
@@ -340,7 +340,8 @@ def test_rebuild_parallel_group_after_snapshot_restore_updates_init_method(worke
     assert moe_config.ep_group is ep_group
     assert moe_config.mc2_group is mc2_group
     dispatcher.refresh_hccl_group.assert_called_once_with()
-    dispatcher.reset_runtime_state_after_snapshot_restore.assert_called_once_with()
+    dispatcher.refresh_constants.assert_called_once_with()
+    comm_method.reset_inference_state.assert_called_once_with()
 
 
 def test_update_worker_info_after_snapshot_restore_updates_env_and_master_ip(worker, monkeypatch):

@@ -217,8 +217,8 @@ def _record_cos_and_sin_cache_interleaved(owner: "torch.nn.Module", cos_sin_cach
     _cos_sin_flat = repeated.view(-1, repeated.shape[-1])
 
 
-def reload_cos_and_sin_after_restore(model: torch.nn.Module) -> bool:
-    """[snapshot] Rebind module-level RoPE caches to restored model buffers.
+def rebind_rotary_caches(model: torch.nn.Module) -> bool:
+    """Rebind module-level RoPE caches to the current model buffers.
 
     MLA/SFA metadata reads cos/sin through module globals. Those globals are
     outside ``state_dict`` and may retain stale NPU storage after restore even

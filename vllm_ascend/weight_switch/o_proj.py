@@ -140,16 +140,18 @@ class ParallelOProjection:
     def uses_full_weight(self) -> bool:
         return self.mode is OProjectionMode.FULL_WEIGHT
 
-    def reset_runtime_state_after_snapshot_restore(self, *, group: Any, tp_group: Any) -> None:
-        """Rebind communication and refresh copies not owned by the model inventory."""
+    def bind_parallel_groups(self, *, group: Any, tp_group: Any) -> None:
         self.config = WeightSwitchConfig.from_group(group, shard_axis=self.config.shard_axis)
         self.tp_group = tp_group
+
+    def reset_inference_state(self) -> None:
+        """Return to local weights after communication has quiesced."""
         self.mode = OProjectionMode.LOCAL_WEIGHT
         for layer, method, state in self._weight_switch_states or ():
             # Restored Work objects cannot be waited on in the new runtime.
             state.handles.clear()
             method.switch_weight(layer, state, use_full_weight=False)
-            state.rebuild_after_snapshot_restore(self.config)
+            state.refresh_weight_copies(self.config)
 
     @property
     def exchanges_tokens(self) -> bool:

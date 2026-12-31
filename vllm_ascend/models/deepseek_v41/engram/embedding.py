@@ -45,7 +45,8 @@ from .npu import (
     gather_dequantize_engram_int8,
     gather_dequantize_host_uva,
     quantize_engram_rows,
-    restore_host_uva_tables,
+    rebind_uva_group,
+    refresh_host_uva_pointers,
 )
 from .parallel import (
     engram_head_shard_rank,
@@ -252,8 +253,11 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 shared.append(param)
         return self._shared_group, shared
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
-        self._shared_group = restore_host_uva_tables(self._shared_group, self._codes_uva, self._scales_uva)
+    def rebind_parallel_groups(self) -> None:
+        self._shared_group = rebind_uva_group(self._shared_group, self._codes_uva, self._scales_uva)
+
+    def refresh_device_pointers(self) -> None:
+        refresh_host_uva_pointers(self._codes_uva, self._scales_uva)
 
     def _get_shard_info(self) -> tuple[int, int]:
         if self.dp_size == 1:

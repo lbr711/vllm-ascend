@@ -6,6 +6,7 @@ import logging
 import torch
 import torch.nn as nn
 
+from vllm_ascend.container_snapshot import protocols
 from vllm_ascend.container_snapshot.model_runner_lifecycle.checkpoint import model_checkpoint_path
 from vllm_ascend.container_snapshot.model_runner_lifecycle.module_lifecycle import (
     get_drafter_model,
@@ -17,33 +18,23 @@ from vllm_ascend.container_snapshot.model_runner_lifecycle.runtime_inventory imp
     metadata_builders,
     restore_runtime_tensors,
 )
-from vllm_ascend.ops.fused_moe.moe_utils import reset_moe_padding_cache_after_snapshot_restore
-from vllm_ascend.ops.rotary_embedding import reload_cos_and_sin_after_restore
+from vllm_ascend.ops.fused_moe.moe_utils import reset_moe_padding_cache
+from vllm_ascend.ops.rotary_embedding import rebind_rotary_caches
 
 logger = logging.getLogger(__name__)
 
 
-def _restore_model_checkpoint(runner, model: nn.Module, model_save_path: str, label: str) -> None:
+def _restore_model_checkpoint(model: nn.Module, model_save_path: str, label: str) -> None:
     restore_state_dict(model, model_save_path, label)
-    restore_model_non_checkpoint_state(model, runner.model_config.dtype, label)
+    restore_model_non_checkpoint_state(model)
 
 
 def restore_model_runner(runner, path: str = "/mnt") -> None:
     model = runner.get_model()
-    _restore_model_checkpoint(
-        runner,
-        model,
-        model_checkpoint_path(runner, path),
-        "model",
-    )
+    _restore_model_checkpoint(model, model_checkpoint_path(runner, path), "model")
     drafter_model = get_drafter_model(runner)
     if drafter_model is not None:
-        _restore_model_checkpoint(
-            runner,
-            drafter_model,
-            model_checkpoint_path(runner, path, drafter=True),
-            "drafter",
-        )
+        _restore_model_checkpoint(drafter_model, model_checkpoint_path(runner, path, drafter=True), "drafter")
 
     _restore_model_runner_runtime_state(runner)
 
@@ -55,8 +46,8 @@ def _restore_model_runner_runtime_state(runner) -> None:
     metadata, runner input buffers, model-module runtime state, and block tables.
     """
     restore_runtime_tensors(runner)
-    reload_cos_and_sin_after_restore(runner.get_model())
-    reset_moe_padding_cache_after_snapshot_restore()
+    rebind_rotary_caches(runner.get_model())
+    reset_moe_padding_cache()
     _reset_v2_runner_runtime_state(runner)
     _reset_target_and_drafter_modules_after_restore(runner)
     # Zeroers retain device-resident address/stride tables, not just KV views.
@@ -189,12 +180,10 @@ def _reset_metadata_builders(builders) -> None:
         if id(builder_or_mask) in seen_ids:
             continue
         seen_ids.add(id(builder_or_mask))
-        reset_state = getattr(builder_or_mask, "reset_runtime_state_after_snapshot_restore", None)
-        if callable(reset_state):
-            reset_state()
-        restore_constants = getattr(builder_or_mask, "restore_constants_after_snapshot_restore", None)
-        if callable(restore_constants):
-            restore_constants()
+        if isinstance(builder_or_mask, protocols.SupportsInferenceStateReset):
+            builder_or_mask.reset_inference_state()
+        if isinstance(builder_or_mask, protocols.SupportsConstantRefresh):
+            builder_or_mask.refresh_constants()
 
 
 @torch.inference_mode()
@@ -219,7 +208,7 @@ def _reset_v2_runner_runtime_state(runner) -> None:
     runner.num_computed_tokens_cpu.zero_()
     _reset_block_tables(runner.block_tables)
     if runner.sparse_kv_offload_manager is not None:
-        runner.sparse_kv_offload_manager.reset_runtime_state_after_snapshot_restore()
+        runner.sparse_kv_offload_manager.rebuild_host_pool()
     runner.reset_encoder_cache()
     _reset_v2_model_state(runner.model_state)
     # A restored idle runner has no outstanding D2H copy or grammar request.
@@ -285,9 +274,8 @@ def _reset_v2_model_state(model_state) -> None:
             for buffer in (prompt.embeds_ptrs, prompt.mask_ptrs, prompt.embeds_lens):
                 buffer.cpu.zero_()
                 buffer.copy_to_uva()
-    reset_state = getattr(model_state, "reset_runtime_state_after_snapshot_restore", None)
-    if reset_state is not None:
-        reset_state()
+    if isinstance(model_state, protocols.SupportsInferenceStateReset):
+        model_state.reset_inference_state()
 
 
 def _reset_target_and_drafter_modules_after_restore(runner) -> None:

@@ -175,8 +175,7 @@ class AscendSFADCPMetadataBuilder(
             device=device,
         )
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
-        super().reset_runtime_state_after_snapshot_restore()
+    def refresh_constants(self) -> None:
         self.dcp_collective_rank_order.copy_(
             build_sfa_dcp_collective_rank_order(get_dcp_group().ranks, self.dcp_collective_rank_order.device)
         )
@@ -520,6 +519,10 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
     """DCP execution, inheriting the shared ordinary and PCP preprocessing."""
 
     can_return_lse_for_decode: bool = True
+
+    def rebind_parallel_groups(self) -> None:
+        self._refresh_dcp_group()
+        super().rebind_parallel_groups()
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)

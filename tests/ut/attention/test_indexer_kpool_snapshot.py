@@ -12,8 +12,8 @@ def test_kpool_builder_discards_per_step_metadata_before_recapture():
     builder._captured_state_tables = {(1, 2, 3): torch.ones(4)}
     builder._state_table_scratch = {1: torch.ones(4)}
     builder._state_table_shapes = {1: (2, 2)}
-    builder.reset_runtime_state_after_snapshot_restore()
-    builder.reset_runtime_state_after_snapshot_restore()
+    builder.reset_inference_state()
+    builder.reset_inference_state()
     assert builder._metadata_buffers == {}
     assert builder._write_metadata_buffers == {}
     assert builder._captured_state_tables == {}
@@ -44,6 +44,6 @@ def test_kpool_indexer_clears_topk_buffer_after_restore():
     backend = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
     backend.topk_indices_buffer = torch.zeros((2, 4), dtype=torch.int32)
 
-    backend.reset_runtime_state_after_snapshot_restore()
+    backend.reset_inference_state()
 
     assert torch.all(backend.topk_indices_buffer == -1)

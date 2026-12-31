@@ -935,7 +935,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.slot_mapping = torch.zeros(self.slot_mapping_shape, dtype=torch.int32, device=self.device)
         self.compressor_metadata_buffers: CompressorMetadataOutput | None = None
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def reset_inference_state(self) -> None:
         """Clear DSA request metadata while preserving feature configuration."""
         self.num_decodes = 0
         self.num_prefills = 0
@@ -2237,9 +2237,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         ascend_config = get_ascend_config()
         self.multistream_dsv4_dsa_overlap = ascend_config.multistream_dsv4_dsa_overlap
 
-    def restore_constants_after_snapshot_restore(self) -> None:
+    def refresh_constants(self) -> None:
         if self.turboquant is not None:
-            self.turboquant.restore_constants_after_snapshot_restore()
+            self.turboquant.refresh_constants()
 
     def _write_kv_cache(self, cache, kv, slot_mapping, *, quantize: bool):
         if self.turboquant is not None:

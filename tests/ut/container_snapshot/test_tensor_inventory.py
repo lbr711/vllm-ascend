@@ -19,6 +19,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.container_snapshot import protocols
+
 ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location(
     "tensor_inventory", ROOT / "vllm_ascend/container_snapshot/model_runner_lifecycle/tensor_inventory.py"
@@ -74,7 +76,7 @@ def test_rope_inventory_restores_shared_global_tables(tmp_path, monkeypatch, app
             assert all(getattr(layer, name) is pair[index] for layer in model)
             assert ns["get_full_cos_and_sin_dsa_for_layer"]("layer1")[index] is pair[index]
         assert state.full_rope_cache[key] is pair
-    assert not hasattr(model[0], "restore_constants_after_snapshot_restore")
+    assert not hasattr(model[0], "refresh_constants")
 
 
 @pytest.mark.parametrize("captured", [False, True])
@@ -82,13 +84,13 @@ def test_prolog_rebuild_only_for_uncaptured_tensors(captured, monkeypatch):
     monkeypatch.setitem(
         sys.modules, "vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory", inventory
     )
-    ns = {"torch": torch, "nn": torch.nn, "Iterable": Iterable, "Iterator": Iterator}
+    ns = {"torch": torch, "nn": torch.nn, "Iterable": Iterable, "Iterator": Iterator, "protocols": protocols}
     source = ROOT / "vllm_ascend/attention/mla_v1.py"
     tree = ast.parse(source.read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendMLAImpl")
     cls.bases = []
     cls.decorator_list = []
-    cls.body = [n for n in cls.body if getattr(n, "name", "") == "restore_lazy_tensors_after_snapshot_restore"]
+    cls.body = [n for n in cls.body if getattr(n, "name", "") == "refresh_lazy_tensors"]
     tree.body = [cls]
     exec(compile(tree, str(source), "exec"), ns)
     source = ROOT / "vllm_ascend/container_snapshot/model_runner_lifecycle/module_lifecycle.py"
@@ -108,7 +110,7 @@ def test_prolog_rebuild_only_for_uncaptured_tensors(captured, monkeypatch):
         impl._prolog_v3_weights = {"weight": torch.ones(2), "num_heads": 1}
     impl._refresh_prolog_v3_weights = Mock()
     for _ in range(2):
-        ns["restore_model_non_checkpoint_state"](model, torch.bfloat16, "target")
+        ns["restore_model_non_checkpoint_state"](model)
     assert impl._refresh_prolog_v3_weights.call_count == (0 if captured else 2)
 
 
@@ -325,10 +327,10 @@ def test_inventory_replaces_removed_model_hooks(tmp_path, monkeypatch, kind):
 @pytest.mark.parametrize(
     "file,cls,method",
     [
-        ("ops/layernorm.py", "AscendRMSNorm", "reset_runtime_state_after_snapshot_restore"),
-        ("attention/indexer.py", "AscendSFAIndexerBackend", "restore_lazy_tensors_after_snapshot_restore"),
-        ("attention/indexer_kpool.py", "Glm5NextKPoolIndexerBackend", "restore_lazy_tensors_after_snapshot_restore"),
-        ("attention/mla_v1.py", "AscendMLAImpl", "reset_runtime_state_after_snapshot_restore"),
+        ("ops/layernorm.py", "AscendRMSNorm", "reset_inference_state"),
+        ("attention/indexer.py", "AscendSFAIndexerBackend", "refresh_lazy_tensors"),
+        ("attention/indexer_kpool.py", "Glm5NextKPoolIndexerBackend", "refresh_lazy_tensors"),
+        ("attention/mla_v1.py", "AscendMLAImpl", "reset_inference_state"),
         ("attention/mla_v1.py", "AscendMLAImpl", "_persist_snapshot_derived_tensors"),
         ("attention/sfa_v1.py", "AscendSFAImpl", "_persist_snapshot_derived_tensors"),
     ],

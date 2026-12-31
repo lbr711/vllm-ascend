@@ -15,6 +15,7 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import logger
 from vllm.utils.network_utils import get_distributed_init_method, get_ip
 
+from vllm_ascend.container_snapshot import protocols
 from vllm_ascend.container_snapshot.distributed import cleanup_dist_env_for_snapshot, snapshot_hccl_teardown
 from vllm_ascend.container_snapshot.model_runner_lifecycle.checkpoint import dump_model_runner
 from vllm_ascend.container_snapshot.model_runner_lifecycle.restore import restore_model_runner
@@ -203,8 +204,9 @@ def _rebuild_parallel_groups(worker) -> None:
         from vllm_ascend.ops.snapshot_mmrs import refresh_mmrs_tp_group
 
         refresh_mmrs_tp_group()
-        moe_comm_methods_and_dispatchers = []
+        moe_owners: dict[int, object] = {}
         for comm_method in _MoECommMethods.values():
+            moe_owners[id(comm_method)] = comm_method
             moe_config = getattr(comm_method, "moe_config", None)
             if moe_config is not None:
                 moe_config.tp_group = get_tp_group()
@@ -214,19 +216,17 @@ def _rebuild_parallel_groups(worker) -> None:
                     moe_config.mc2_group = get_mc2_group()
 
             dispatcher = getattr(comm_method, "token_dispatcher", None)
-            moe_comm_methods_and_dispatchers.extend((comm_method, dispatcher))
-            refresh_fn = getattr(dispatcher, "refresh_hccl_group", None)
-            if callable(refresh_fn):
-                refresh_fn()
-
-        reset_ids: set[int] = set()
-        for comm_method_or_dispatcher in moe_comm_methods_and_dispatchers:
-            if comm_method_or_dispatcher is None or id(comm_method_or_dispatcher) in reset_ids:
+            if dispatcher is None or id(dispatcher) in moe_owners:
                 continue
-            reset_ids.add(id(comm_method_or_dispatcher))
-            reset_state = getattr(comm_method_or_dispatcher, "reset_runtime_state_after_snapshot_restore", None)
-            if callable(reset_state):
-                reset_state()
+            moe_owners[id(dispatcher)] = dispatcher
+            if isinstance(dispatcher, protocols.SupportsHCCLGroupRefresh):
+                dispatcher.refresh_hccl_group()
+
+        for owner in moe_owners.values():
+            if isinstance(owner, protocols.SupportsConstantRefresh):
+                owner.refresh_constants()
+            if isinstance(owner, protocols.SupportsInferenceStateReset):
+                owner.reset_inference_state()
     logger.info(
         "[snapshot][parallel] group rebuild completed: rank=%s duration=%.2f s",
         worker.rank,

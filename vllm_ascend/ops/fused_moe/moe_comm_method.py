@@ -105,7 +105,7 @@ class MoECommMethod(ABC):
         self.prepare_finalize.set_lora_context(lora_context)
         self.token_dispatcher.set_lora_context(lora_context)
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def reset_inference_state(self) -> None:
         # Force-EPLB tables are device tensors outside the model checkpoint.
         # The original builder recreates them before capture or eager reuse.
         cache = getattr(self, "_force_eplb_topk_cache", None)
@@ -399,8 +399,8 @@ class FusedMC2CommImpl(MoECommMethod):
         )
         return True
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
-        super().reset_runtime_state_after_snapshot_restore()
+    def reset_inference_state(self) -> None:
+        super().reset_inference_state()
         shared = getattr(self, "_shared_mega_moe_buffer", None)
         if shared is None:
             self.mega_moe_symm_buffer = None

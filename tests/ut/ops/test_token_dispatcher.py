@@ -46,21 +46,28 @@ from vllm_ascend.quantization.quant_type import QuantType
 MXFP4_TEST_DTYPE = getattr(torch, "float4_e2m1fn_x2", torch.float16)
 
 
-def test_all2allv_snapshot_reset_preserves_expert_buffer_alias():
+def test_all2allv_refresh_constants_preserves_expert_buffer_alias():
     dispatcher = TokenDispatcherWithAll2AllV.__new__(TokenDispatcherWithAll2AllV)
     dispatcher.num_local_experts = 2
     expert_ids = torch.full((4,), -1, dtype=torch.int32)
     dispatcher.expert_ids_per_ep_rank = expert_ids
+    input_staging = dispatcher._input_splits_staging = torch.empty(2, dtype=torch.int64)
+    output_staging = dispatcher._output_splits_staging = torch.empty(2, dtype=torch.int64)
+    copy_done = dispatcher._splits_copy_done = object()
 
     with patch.object(
         dispatcher,
         "_build_expert_ids_per_ep_rank",
         return_value=torch.arange(4, dtype=torch.int32),
     ):
-        dispatcher.reset_runtime_state_after_snapshot_restore()
+        dispatcher.refresh_constants()
 
     assert dispatcher.expert_ids_per_ep_rank is expert_ids
     assert torch.equal(expert_ids, torch.arange(4, dtype=torch.int32))
+    inputs, outputs, event = dispatcher._get_split_copy_state(torch.int64)
+    assert inputs is input_staging
+    assert outputs is output_staging
+    assert event is copy_done
 
 
 def build_token_dispatch_input_fixture(
@@ -985,19 +992,26 @@ class TestTokenDispatcherWithAllGather(TestBase):
         self.assertIsInstance(results.combine_metadata, MoEAllGatherCombineMetadata)
 
 
-def test_all2allv_reset_runtime_state_after_snapshot_restore_rebuilds_expert_ids():
+def test_all2allv_refresh_constants_rebuilds_expert_ids():
     dispatcher = object.__new__(TokenDispatcherWithAll2AllV)
     dispatcher.num_experts = 4
     dispatcher.num_local_experts = 2
     dispatcher.expert_ids_per_ep_rank = torch.full((4,), -1, dtype=torch.int32)
 
     with patch.object(torch.npu, "current_device", return_value="cpu"):
-        dispatcher.reset_runtime_state_after_snapshot_restore()
+        dispatcher.refresh_constants()
 
     torch.testing.assert_close(
         dispatcher.expert_ids_per_ep_rank,
         torch.tensor([0, 1, 0, 1], dtype=torch.int32),
     )
+
+
+def test_all2allv_refresh_constants_skips_single_local_expert():
+    dispatcher = object.__new__(TokenDispatcherWithAll2AllV)
+    dispatcher.num_local_experts = 1
+    dispatcher.refresh_constants()
+    assert not hasattr(dispatcher, "expert_ids_per_ep_rank")
 
 
 class TestTokenDispatcherWithAll2AllV(TestBase):

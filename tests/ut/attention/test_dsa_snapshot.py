@@ -1,7 +1,13 @@
+from types import SimpleNamespace
+
 import torch
 
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.container_snapshot.model_runner_lifecycle.runtime_inventory import (
+    capture_runtime_tensors,
+    restore_runtime_tensors,
+)
 
 
 def test_metadata_builder_reset_clears_requests_and_preserves_configuration():
@@ -28,7 +34,6 @@ def test_metadata_builder_reset_clears_requests_and_preserves_configuration():
         "cu_seqlens_ori_kv",
         "cu_seqlens_cmp_kv",
         "seqused_q",
-        "_zero_i32",
         "slot_mapping",
     )
     for name in tensor_names:
@@ -42,8 +47,25 @@ def test_metadata_builder_reset_clears_requests_and_preserves_configuration():
     builder.spec_slot_mapping = [torch.ones(2, dtype=torch.int32)]
     builder.spec_sas_metadata = [torch.ones(2, dtype=torch.int32)]
 
-    builder.reset_runtime_state_after_snapshot_restore()
+    # The inventory owns the zero constant; the builder owns request scratch.
+    runner = SimpleNamespace(
+        attn_groups=[[SimpleNamespace(metadata_builders=[builder], kernel_block_offsets=None)]],
+        block_tables=SimpleNamespace(dcp_sharded=None),
+        speculator=None,
+        model_state=None,
+        sampler=None,
+        rejection_sampler=None,
+    )
+    builder._zero_i32 = torch.zeros(1, dtype=torch.int32)
+    pointer = builder._zero_i32.data_ptr()
+    capture_runtime_tensors(runner)
+    builder._zero_i32.fill_(1)
+    restore_runtime_tensors(runner)
+    assert builder._zero_i32.item() == 0
+    assert torch.all(builder.slot_mapping == 1)
+    builder.reset_inference_state()
 
+    assert builder._zero_i32.data_ptr() == pointer and builder._zero_i32.item() == 0
     assert builder.num_decodes == 0
     assert builder.num_prefills == 0
     assert builder.num_decode_tokens == 0
@@ -91,7 +113,7 @@ def test_v41_metadata_builder_reset_clears_requests_and_preserves_configuration(
     builder._device_metadata_enabled = True
     builder._device_metadata_tasks = (object(),)
 
-    builder.reset_runtime_state_after_snapshot_restore()
+    builder.reset_inference_state()
 
     assert torch.all(builder._slot_mapping == -1)
     assert torch.all(builder._slot_mapping_2d == -1)

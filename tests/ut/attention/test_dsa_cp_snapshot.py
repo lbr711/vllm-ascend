@@ -24,20 +24,20 @@ def test_smla_sinks_restored_in_place():
     address = state.sinks.data_ptr()
     for _ in range(2):
         state.sinks.zero_()
-        builder.reset_runtime_state_after_snapshot_restore()
+        builder.reset_inference_state()
         torch.testing.assert_close(state.sinks, torch.full((4,), SMLA_DEFAULT_SINK_VALUE))
         assert state.sinks.data_ptr() == address
 
 
 def test_pcp_builder_restores_local_and_global_metadata():
     builder = AscendDSAPCPMetadataBuilder.__new__(AscendDSAPCPMetadataBuilder)
-    builder._global_metadata_builder = Mock(spec=AscendDSAMetadataBuilder)
+    builder._global_metadata_builder = SimpleNamespace(reset_inference_state=Mock())
     group = SimpleNamespace(metadata_builders=[builder, builder])
     runner = SimpleNamespace(attn_groups=[[group]], speculator=None, model_state=None)
-    with patch.object(AscendDSAMetadataBuilder, "reset_runtime_state_after_snapshot_restore") as local:
+    with patch.object(AscendDSAMetadataBuilder, "reset_inference_state") as local:
         _reset_metadata_builders(list(metadata_builders(runner)))
     local.assert_called_once_with()
-    builder._global_metadata_builder.reset_runtime_state_after_snapshot_restore.assert_called_once_with()
+    builder._global_metadata_builder.reset_inference_state.assert_called_once_with()
 
 
 @pytest.mark.parametrize("impl_cls", [AscendDSAPCPImpl, AscendSFAImpl])
@@ -51,7 +51,8 @@ def test_parallel_projection_rebinds_groups(impl_cls):
         patch(f"{impl_cls.__module__}.get_pcp_group") as pcp,
         patch(f"{impl_cls.__module__}.get_tp_group") as tp,
     ):
-        impl.reset_runtime_state_after_snapshot_restore()
-    impl._parallel_o_proj.reset_runtime_state_after_snapshot_restore.assert_called_once_with(
-        group=pcp.return_value, tp_group=tp.return_value
-    )
+        impl.rebind_parallel_groups()
+    impl._parallel_o_proj.bind_parallel_groups.assert_called_once_with(group=pcp.return_value, tp_group=tp.return_value)
+    impl._parallel_o_proj.reset_inference_state.assert_not_called()
+    impl.reset_inference_state()
+    impl._parallel_o_proj.reset_inference_state.assert_called_once_with()

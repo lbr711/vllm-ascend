@@ -246,7 +246,7 @@ def test_v2_restore_uses_current_pcp_factory_contract():
         restore._reset_v2_runner_runtime_state(runner)
 
     assert not kernel._compiled_cache
-    runner.sparse_kv_offload_manager.reset_runtime_state_after_snapshot_restore.assert_called_once_with()
+    runner.sparse_kv_offload_manager.rebuild_host_pool.assert_called_once_with()
     assert runner.batch_sharder.draft_logits is new_logits
     kernel.compile_many.assert_called_once_with(("used",))
     unused.compile_many.assert_not_called()

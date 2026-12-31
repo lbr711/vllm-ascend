@@ -128,8 +128,8 @@ class WeightSwitchState:
     repeat_parts: dict[str, WeightSwitchRepeatPart] = field(default_factory=dict)
     handles: list[torch.distributed.Work] = field(default_factory=list)
 
-    def rebuild_after_snapshot_restore(self, config: WeightSwitchConfig) -> None:
-        """Refresh independent copies after checkpoint restores local tensors.
+    def refresh_weight_copies(self, config: WeightSwitchConfig) -> None:
+        """Refresh independent copies from the current local tensors.
 
         Keep storage and aliases intact. Gather destinations are overwritten by
         the next collective before use; only its inputs and repeat copies need

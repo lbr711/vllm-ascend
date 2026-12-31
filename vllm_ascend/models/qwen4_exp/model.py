@@ -132,7 +132,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
                 name: dims for name, dims in dynamic_arg_dims.items() if name != "query_start_loc"
             }
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def rebind_parallel_groups(self) -> None:
         # Both device and host PLE embeddings retain their original ETP group.
         for layer in self.layers[self.start_layer : self.end_layer]:
             if layer.ple is not None:

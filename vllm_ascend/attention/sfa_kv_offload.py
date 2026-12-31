@@ -218,8 +218,8 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
             return ("copy_sfa_blocks", "copy_sfa_parts", "copy_sfa_token_bytes")
         return ()
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
-        super().reset_runtime_state_after_snapshot_restore()
+    def reset_inference_state(self) -> None:
+        super().reset_inference_state()
         if self.use_fused_copy_sfa:
             self.lim_last_prefix.zero_()
             self.lim_last_cache.fill_(-1)
@@ -609,8 +609,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         self.fused_overlap_last_req_ids: torch.Tensor | None = None
         self._fused_overlap_selection_capacity: tuple[int, int, int, int] | None = None
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
-        super().reset_runtime_state_after_snapshot_restore()
+    def reset_inference_state(self) -> None:
+        super().reset_inference_state()
         self._current_layer_name = None
         self._copy_sfa_metadata = None
         if self.use_fused_copy_sfa and not self.skip_topk:

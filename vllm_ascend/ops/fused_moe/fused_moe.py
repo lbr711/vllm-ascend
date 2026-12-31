@@ -209,11 +209,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             self.moe_config.ep_group = get_ep_group()
             self.moe_config.mc2_group = get_mc2_group()
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def rebind_parallel_groups(self) -> None:
         # The comm-method registry retains only the last config per shape.
         self._bind_parallel_groups()
         if self.ascend_shared_experts is not None:
-            self.ascend_shared_experts.reset_runtime_state_after_snapshot_restore()
+            self.ascend_shared_experts.rebind_parallel_groups()
 
     def forward(
         self,

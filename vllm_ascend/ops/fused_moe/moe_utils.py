@@ -450,7 +450,7 @@ _PAD_ZERO_BLOCKS: dict[tuple, torch.Tensor] = {}
 
 
 @torch.inference_mode()
-def reset_moe_padding_cache_after_snapshot_restore() -> None:
+def reset_moe_padding_cache() -> None:
     """Restore cached padding zeros in place, preserving existing tensor aliases."""
     for zero_block in _PAD_ZERO_BLOCKS.values():
         zero_block.zero_()

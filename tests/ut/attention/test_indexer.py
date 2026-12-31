@@ -136,11 +136,11 @@ def test_sfa_indexer_snapshot_uses_restored_dcp_group(pcp_size, dcp_size, sharde
     with patch.object(indexer_module, "get_dcp_group", return_value=SimpleNamespace(ranks=[4, 0])) as get_group:
         if sharded and pcp_size > 1:
             order = builder.dcp_collective_rank_order
-            builder.reset_runtime_state_after_snapshot_restore()
+            builder.refresh_constants()
             assert builder.dcp_collective_rank_order is order
             torch.testing.assert_close(order, torch.tensor([1, 0], dtype=torch.int32))
         else:
-            builder.reset_runtime_state_after_snapshot_restore()
+            builder.refresh_constants()
             get_group.assert_not_called()
 
 

@@ -1389,7 +1389,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
     def snapshot_tensor_fields(self) -> tuple[str, ...]:
         return ("replicated_col_idx_buf",) if self.use_dcp or (self.use_sharded_dcp and self.use_pcp) else ()
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def refresh_constants(self) -> None:
         if self.use_sharded_dcp and self.use_pcp:
             self.dcp_collective_rank_order.copy_(
                 build_sfa_dcp_collective_rank_order(get_dcp_group().ranks, self.dcp_collective_rank_order.device)

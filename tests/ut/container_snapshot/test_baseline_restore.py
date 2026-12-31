@@ -25,6 +25,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_ascend.container_snapshot import protocols
 from vllm_ascend.container_snapshot.model_runner_lifecycle import tensor_inventory
 from vllm_ascend.container_snapshot.model_runner_lifecycle.runtime_inventory import (
     capture_runtime_tensors,
@@ -33,7 +34,7 @@ from vllm_ascend.container_snapshot.model_runner_lifecycle.runtime_inventory imp
 )
 
 ROOT = Path(__file__).resolve().parents[3] / "vllm_ascend"
-HOOK = "reset_runtime_state_after_snapshot_restore"
+HOOK = "reset_inference_state"
 
 
 @pytest.mark.parametrize("flags", [(), (True,), (False,), (True, False)])
@@ -85,7 +86,7 @@ def test_metadata_restore_accepts_inference_tensors(use_smla):
     builder.nope_states = {None: state}
     calls = []
     builder.attn_mask_builder = SimpleNamespace(
-        reset_runtime_state_after_snapshot_restore=lambda: calls.append(torch.is_inference_mode_enabled())
+        reset_inference_state=lambda: calls.append(torch.is_inference_mode_enabled())
     )
     pointers = [t.data_ptr() for t in tensors]
     with torch.inference_mode(False):
@@ -102,7 +103,7 @@ def test_metadata_restore_accepts_inference_tensors(use_smla):
 
 def test_all2all_expert_ids_restore_accepts_inference_tensor():
     ns = {"torch": torch, "Base": object}
-    load_nodes("ops/fused_moe/token_dispatcher.py", ["TokenDispatcherWithAll2AllV"], ns, methods=[HOOK])
+    load_nodes("ops/fused_moe/token_dispatcher.py", ["TokenDispatcherWithAll2AllV"], ns, methods=["refresh_constants"])
     dispatcher = ns["TokenDispatcherWithAll2AllV"]()
     dispatcher.num_local_experts = 2
     dispatcher._build_expert_ids_per_ep_rank = lambda: torch.tensor([0, 1, 0, 1])
@@ -111,7 +112,7 @@ def test_all2all_expert_ids_restore_accepts_inference_tensor():
     pointer = dispatcher.expert_ids_per_ep_rank.data_ptr()
     with torch.inference_mode(False):
         for _ in range(2):
-            dispatcher.reset_runtime_state_after_snapshot_restore()
+            dispatcher.refresh_constants()
     assert dispatcher.expert_ids_per_ep_rank.tolist() == [0, 1, 0, 1]
     assert dispatcher.expert_ids_per_ep_rank.data_ptr() == pointer
 
@@ -202,7 +203,7 @@ def test_v2_mamba_restore_preserves_buffers_and_invalidates_context(align):
 
 def test_v2_model_state_restore_dispatches_owner_hook(monkeypatch):
     class MambaState:
-        reset_runtime_state_after_snapshot_restore = Mock()
+        reset_inference_state = Mock()
 
     default_module = ModuleType("vllm.v1.worker.gpu.model_states.default")
     default_module.DefaultModelState = type("DefaultModelState", (), {})
@@ -210,9 +211,9 @@ def test_v2_model_state_restore_dispatches_owner_hook(monkeypatch):
     ns = {"torch": torch}
     load_nodes("container_snapshot/model_runner_lifecycle/restore.py", ["_reset_v2_model_state"], ns)
     ns["_reset_v2_model_state"](SimpleNamespace())
-    MambaState.reset_runtime_state_after_snapshot_restore.assert_not_called()
+    MambaState.reset_inference_state.assert_not_called()
     ns["_reset_v2_model_state"](MambaState())
-    MambaState.reset_runtime_state_after_snapshot_restore.assert_called_once()
+    MambaState.reset_inference_state.assert_called_once()
 
 
 @pytest.mark.parametrize("multimodal,prompt_embeds", [(False, False), (True, False), (False, True), (True, True)])
@@ -329,8 +330,8 @@ def test_restore_rebuilds_only_initialized_kv_zeroers(initialized):
         name: lambda *args: None
         for name in (
             "restore_runtime_tensors",
-            "reload_cos_and_sin_after_restore",
-            "reset_moe_padding_cache_after_snapshot_restore",
+            "rebind_rotary_caches",
+            "reset_moe_padding_cache",
             "_reset_v2_runner_runtime_state",
         )
     }
@@ -365,17 +366,18 @@ def test_vocab_restore_rebinds_only_active_groups(mode, exchange, reduce):
     ns = {"Enum": Enum, "auto": auto, "Base": object}
     ns.update({f"get_{name}_group": Mock(return_value=group) for name, group in groups.items()})
     load_nodes(path, ["VocabParallelMode"], ns)
-    load_nodes(path, ["AscendVocabParallelEmbedding"], ns, methods=[HOOK])
+    load_nodes(path, ["AscendVocabParallelEmbedding"], ns, methods=["rebind_parallel_groups"])
     layer = ns["AscendVocabParallelEmbedding"]()
     layer.parallel_mode = ns["VocabParallelMode"][mode]
     layer.token_exchange_group = object() if exchange else None
     layer.output_reduce_group = object() if reduce else None
-    layer.reset_runtime_state_after_snapshot_restore()
+    layer.rebind_parallel_groups()
     assert layer.token_exchange_group is groups.get(exchange)
     assert layer.output_reduce_group is groups.get(reduce)
 
 
 def load_nodes(path, names, namespace, methods=None):
+    namespace["protocols"] = protocols
     tree = ast.parse((ROOT / path).read_text())
     nodes = [node for node in tree.body if getattr(node, "name", None) in names]
     assert len(nodes) == len(names)
@@ -461,6 +463,8 @@ def test_resume_clears_force_eplb_tables_before_reuse(monkeypatch, fused_mc2, dp
     cls = hook_ns["FusedMC2CommImpl"] if fused_mc2 else base
     method = cls()
     method.mega_moe_symm_buffer = object()
+    dispatcher = SimpleNamespace(refresh_hccl_group=Mock(), refresh_constants=Mock())
+    method.token_dispatcher = dispatcher
     methods = {"active": method, "alias": method, "unused": base()}
     for module_name, attrs in (
         ("vllm.distributed.parallel_state", {"get_dp_group": Mock(), "get_ep_group": Mock()}),
@@ -501,8 +505,10 @@ def test_resume_clears_force_eplb_tables_before_reuse(monkeypatch, fused_mc2, dp
     for table in tables:
         table.fill_(-1)  # Simulate lost device contents while Python cache keys survive.
     cache = method._force_eplb_topk_cache
-    for _ in range(2):
+    for attempt in (1, 2):
         ns["_rebuild_parallel_groups"](worker)
+        assert dispatcher.refresh_hccl_group.call_count == attempt
+        assert dispatcher.refresh_constants.call_count == attempt
         expected_ip = "10.0.0.2" if (dp_size, nnodes) == (1, 1) else "10.0.0.1"
         assert worker.distributed_init_method == f"tcp://{expected_ip}:29502"
         assert worker.vllm_config.parallel_config.data_parallel_master_ip == "10.0.0.1"
@@ -740,7 +746,9 @@ def test_pp_restore_resets_buffers_and_rebinds_v2_group(last, backend, monkeypat
 @pytest.mark.parametrize("ep_size", [1, 2])
 def test_refreshes_each_layers_moe_group_aliases_including_drafter(ep_size):
     ns = {"Base": torch.nn.Module, "nn": torch.nn, "torch": torch, "Iterable": Iterable, "Iterator": Iterator}
-    load_nodes("ops/fused_moe/fused_moe.py", ["AscendMoERunner"], ns, {HOOK, "_bind_parallel_groups"})
+    load_nodes(
+        "ops/fused_moe/fused_moe.py", ["AscendMoERunner"], ns, {"rebind_parallel_groups", "_bind_parallel_groups"}
+    )
     load_nodes(
         "container_snapshot/model_runner_lifecycle/module_lifecycle.py",
         ["_iter_modules_and_impls", "reset_modules_runtime_state"],
@@ -749,7 +757,7 @@ def test_refreshes_each_layers_moe_group_aliases_including_drafter(ep_size):
     layers = [ns["AscendMoERunner"]() for _ in range(3)]
     for layer in layers:
         layer.moe_config = SimpleNamespace(ep_size=ep_size)
-        layer.ascend_shared_experts = SimpleNamespace(reset_runtime_state_after_snapshot_restore=Mock())
+        layer.ascend_shared_experts = SimpleNamespace(rebind_parallel_groups=Mock())
     layers[-1].ascend_shared_experts = None
     target, draft = torch.nn.Sequential(*layers[:2]), torch.nn.Sequential(*layers[1:])
     for i in (1, 2):
@@ -765,7 +773,7 @@ def test_refreshes_each_layers_moe_group_aliases_including_drafter(ep_size):
             else:
                 assert not hasattr(config, "ep_group") and not hasattr(config, "mc2_group")
             if layer.ascend_shared_experts:
-                assert layer.ascend_shared_experts.reset_runtime_state_after_snapshot_restore.call_count == i
+                assert layer.ascend_shared_experts.rebind_parallel_groups.call_count == i
 
 
 def test_shared_mega_moe_rebinds_once_via_owner():
@@ -783,7 +791,7 @@ def test_shared_mega_moe_rebinds_once_via_owner():
         group = object()
         ns["get_mc2_group"] = Mock(return_value=group)
         for method in order:
-            method.reset_runtime_state_after_snapshot_restore()
+            method.reset_inference_state()
         assert shared.restore.call_count == i
         shared.restore.assert_called_with(group)
         assert main.mega_moe_symm_buffer is owner and draft.mega_moe_symm_buffer is view
@@ -855,8 +863,8 @@ def test_pp_hooks_are_snapshot_only_and_ordered(monkeypatch, pp_size):
     ns.update(
         {
             "restore_runtime_tensors": lambda _: events.append("restore_tensors"),
-            "reload_cos_and_sin_after_restore": lambda _: None,
-            "reset_moe_padding_cache_after_snapshot_restore": lambda: None,
+            "rebind_rotary_caches": lambda _: None,
+            "reset_moe_padding_cache": lambda: None,
             "_reset_v2_runner_runtime_state": lambda _: events.append("runner"),
             "_reset_target_and_drafter_modules_after_restore": lambda _: events.append("modules"),
         }
@@ -1179,7 +1187,7 @@ def test_turboquant_restore_preserves_contents_and_addresses(legacy):
     }
     load_nodes(str(path.relative_to(ROOT)), ["TurboQuantLatent", "_get_legacy_transforms"], ns)
     latent = ns["TurboQuantLatent"](legacy_hadamard=legacy)
-    latent.restore_constants_after_snapshot_restore()
+    latent.refresh_constants()
     assert latent.rotation is None
     latent._initialize(torch.device("cpu"))
     names = ("rotation", "centroids", "norm_lut") + (("inverse_rotation",) if legacy else ())
@@ -1190,7 +1198,7 @@ def test_turboquant_restore_preserves_contents_and_addresses(legacy):
     for _ in range(2):
         for name in names:
             getattr(latent, name).fill_(42)
-        latent.restore_constants_after_snapshot_restore()
+        latent.refresh_constants()
         for name in names:
             torch.testing.assert_close(getattr(latent, name), original[name], rtol=0, atol=0)
             assert getattr(latent, name).data_ptr() == addresses[name]
@@ -1236,17 +1244,17 @@ def test_indexer_inventory_restores_hadamard_for_both_quantization_paths(c8, c4)
 @pytest.mark.parametrize("enabled", [False, True])
 def test_sfa_restores_nested_turboquant_helper(enabled):
     ns = {"Base": object, "PreprocessType": SimpleNamespace(PROLOG_V3=object())}
-    load_nodes("attention/sfa_v1.py", ["AscendSFAImpl"], ns, {HOOK, "restore_constants_after_snapshot_restore"})
+    load_nodes("attention/sfa_v1.py", ["AscendSFAImpl"], ns, {HOOK, "refresh_constants"})
     impl = ns["AscendSFAImpl"]()
     impl.topk_indices_buffer = torch.zeros(2, dtype=torch.int32)
     impl._parallel_o_proj = None
     impl.turboquant = Mock() if enabled else None
     impl.preprocess_type = None
     getattr(impl, HOOK)()
-    impl.restore_constants_after_snapshot_restore()
+    impl.refresh_constants()
     assert torch.all(impl.topk_indices_buffer == -1)
     if enabled:
-        impl.turboquant.restore_constants_after_snapshot_restore.assert_called_once()
+        impl.turboquant.refresh_constants.assert_called_once()
 
 
 @pytest.mark.parametrize("optional_buffers", [False, True])
@@ -1257,7 +1265,7 @@ def test_v41_builder_refills_metadata_and_rebinds_source_rope(optional_buffers):
         "attention/dsa_v41.py",
         ["AscendDSAV41MetadataBuilder"],
         ns,
-        {HOOK, "prepare_source_rope", "restore_constants_after_snapshot_restore"},
+        {HOOK, "prepare_source_rope", "refresh_constants"},
     )
     load_nodes("container_snapshot/model_runner_lifecycle/restore.py", ["_reset_metadata_builders"], ns)
     builder = ns["AscendDSAV41MetadataBuilder"]()
@@ -1299,7 +1307,7 @@ def test_v41_builder_refills_metadata_and_rebinds_source_rope(optional_buffers):
 
 
 def test_v41_pcp_rebuilds_rope_aliases_before_first_metadata_build():
-    constants_hook = "restore_constants_after_snapshot_restore"
+    constants_hook = "refresh_constants"
     ns = {
         "torch": torch,
         "Base": type(
@@ -1361,14 +1369,15 @@ def test_pcp_weight_switch_reset_delegates_to_projection_owner():
     group, tp_group = object(), object()
     get_group = Mock(return_value=group)
     ns = {"Base": base, "get_pcp_group": get_group, "get_tp_group": lambda: tp_group}
-    load_nodes("attention/context_parallel/dsa_cp.py", ["AscendDSAPCPImpl"], ns, {HOOK})
+    load_nodes("attention/context_parallel/dsa_cp.py", ["AscendDSAPCPImpl"], ns, {HOOK, "rebind_parallel_groups"})
     impl = ns["AscendDSAPCPImpl"]()
     impl._parallel_o_proj = Mock()
+    impl.rebind_parallel_groups()
+    impl._parallel_o_proj.reset_inference_state.assert_not_called()
     getattr(impl, HOOK)()
     base_reset.assert_not_called()  # Base DSA constants have a separate dispatcher.
-    impl._parallel_o_proj.reset_runtime_state_after_snapshot_restore.assert_called_once_with(
-        group=group, tp_group=tp_group
-    )
+    impl._parallel_o_proj.bind_parallel_groups.assert_called_once_with(group=group, tp_group=tp_group)
+    impl._parallel_o_proj.reset_inference_state.assert_called_once_with()
 
 
 def test_engram_resets_replay_cache_and_visits_both_replay_builders():
@@ -1384,7 +1393,7 @@ def test_engram_resets_replay_cache_and_visits_both_replay_builders():
     )
     runner = SimpleNamespace(attn_groups=[], speculator=None, model_state=state)
     for _ in range(2):
-        state.reset_runtime_state_after_snapshot_restore()
+        state.reset_inference_state()
         assert state._replay_groups is state._cg_mode is state._engram_inputs is None
         assert state.decoder_replay_state.metadata_ready is None
         assert list(metadata_builders(runner)) == ["replay", "swa"]
@@ -1398,20 +1407,20 @@ def test_pcp_builder_resets_nested_global_builder():
     )
     load_nodes("container_snapshot/model_runner_lifecycle/restore.py", ["_reset_metadata_builders"], ns)
     builder = ns["AscendDSAPCPMetadataBuilder"]()
-    builder._global_metadata_builder = Mock()
+    builder._global_metadata_builder = SimpleNamespace(reset_inference_state=Mock())
     group = SimpleNamespace(metadata_builders=[builder, builder])
     runner = SimpleNamespace(attn_groups=[[group]], speculator=None, model_state=None)
     ns["_reset_metadata_builders"](list(metadata_builders(runner)))
     base_reset.assert_called_once()
-    builder._global_metadata_builder.reset_runtime_state_after_snapshot_restore.assert_called_once()
+    builder._global_metadata_builder.reset_inference_state.assert_called_once()
 
 
 @pytest.mark.parametrize("initialized", [False, True])
 def test_mla_current_kv_index_constant_restored_in_place(initialized):
     base_reset = Mock()
-    lazy = "restore_lazy_tensors_after_snapshot_restore"
+    lazy = "refresh_lazy_tensors"
     ns = {"Base": type("Base", (), {lazy: lambda self, *args, **kwargs: base_reset()}), "torch": torch}
-    load_nodes("attention/context_parallel/mla_cp.py", ["AscendMlaDCPImpl"], ns, {HOOK, lazy})
+    load_nodes("attention/context_parallel/mla_cp.py", ["AscendMlaDCPImpl"], ns, {"rebind_parallel_groups", lazy})
     impl = ns["AscendMlaDCPImpl"]()
     impl._refresh_dcp_group = Mock()
     indices = torch.full((8,), 123, dtype=torch.int64)
@@ -1421,8 +1430,8 @@ def test_mla_current_kv_index_constant_restored_in_place(initialized):
     prefill_indices = torch.full((16,), 789, dtype=torch.int64)
     impl._dcp_prefill_current_kv_buffers = (scratch, scratch, prefill_indices) if initialized else None
     for _ in range(2):
-        getattr(impl, HOOK)()
-        getattr(impl, lazy)(torch.bfloat16)
+        impl.rebind_parallel_groups()
+        impl.refresh_lazy_tensors()
         if initialized:
             torch.testing.assert_close(indices, torch.arange(8))
             assert indices.data_ptr() == address
@@ -1432,24 +1441,24 @@ def test_mla_current_kv_index_constant_restored_in_place(initialized):
     assert base_reset.call_count == 2  # Keep inherited lazy PROLOG restoration.
     if initialized:
         indices.fill_(99)
-        getattr(impl, lazy)(torch.bfloat16, restored_tensor_ids={id(indices)})
+        impl.refresh_lazy_tensors(skip_tensor_ids={id(indices)})
         assert torch.all(indices == 99)  # Inventory-owned contents are not overwritten.
 
 
 def test_mla_base_refreshes_lazy_prolog():
-    rebuild = "restore_lazy_tensors_after_snapshot_restore"
+    rebuild = "refresh_lazy_tensors"
     ns = {"Base": object, "torch": torch}
     load_nodes("attention/mla_v1.py", ["AscendMLAImpl"], ns, {rebuild})
     impl = ns["AscendMLAImpl"]()
     impl._refresh_prolog_v3_weights = Mock()
     impl._prolog_v3_weights = {"weight": torch.ones(2), "num_heads": 1}
     for _ in range(2):
-        getattr(impl, rebuild)(torch.bfloat16)
+        impl.refresh_lazy_tensors()
     assert impl._refresh_prolog_v3_weights.call_count == 2
-    getattr(impl, rebuild)(torch.bfloat16, restored_tensor_ids={id(impl._prolog_v3_weights["weight"])})
+    impl.refresh_lazy_tensors(skip_tensor_ids={id(impl._prolog_v3_weights["weight"])})
     assert impl._refresh_prolog_v3_weights.call_count == 2
     impl._prolog_v3_weights = None
-    getattr(impl, rebuild)(torch.bfloat16)
+    impl.refresh_lazy_tensors()
     assert impl._refresh_prolog_v3_weights.call_count == 2
 
 
@@ -1499,17 +1508,17 @@ def test_sfa_reset_keeps_inventory_owned_clip_alpha():
 
 def test_dsa_impl_restores_turboquant_only_when_present():
     ns = {"Base": object}
-    constants = "restore_constants_after_snapshot_restore"
+    constants = "refresh_constants"
     load_nodes("attention/dsa_v1.py", ["AscendDSAImpl"], ns, {constants})
     impl = ns["AscendDSAImpl"]()
     impl.turboquant = Mock()
     getattr(impl, constants)()
-    impl.turboquant.restore_constants_after_snapshot_restore.assert_called_once()
+    impl.turboquant.refresh_constants.assert_called_once()
     impl.turboquant = None
     getattr(impl, constants)()
 
 
-def test_runtime_dispatch_resets_once_without_restoring_constants():
+def test_runtime_dispatch_preserves_owner_order_and_shared_impl_scope():
     ns = {"torch": torch, "nn": torch.nn, "Iterable": Iterable, "Iterator": Iterator}
     load_nodes(
         "container_snapshot/model_runner_lifecycle/module_lifecycle.py",
@@ -1517,13 +1526,45 @@ def test_runtime_dispatch_resets_once_without_restoring_constants():
         ns,
     )
     events = []
-    model = torch.nn.Module()
-    model.impl = SimpleNamespace(
-        reset_runtime_state_after_snapshot_restore=lambda: events.append("reset"),
-        restore_constants_after_snapshot_restore=lambda: events.append("unexpected_constants"),
+    model, draft = torch.nn.Module(), torch.nn.Module()
+    model.impl = draft.impl = SimpleNamespace(
+        refresh_kv_cache_constants=lambda layer: events.append(layer),
+        rebind_parallel_groups=lambda: events.append("groups"),
+        refresh_device_pointers=lambda: events.append("pointers"),
+        reset_inference_state=lambda: events.append("reset"),
+        refresh_constants=lambda: events.append("unexpected_constants"),
     )
-    ns["reset_modules_runtime_state"]((model, model))
-    assert events == ["reset"]
+    for _ in range(2):
+        events.clear()
+        assert ns["reset_modules_runtime_state"]((model, model, draft)) == 1
+        assert events == [model, "groups", "pointers", "reset", draft]
+
+
+def test_sfa_dcp_rebind_preserves_base_projection_and_runtime_reset():
+    ns = {
+        "Base": object,
+        "PreprocessType": SimpleNamespace(PROLOG_V3=object()),
+        "get_pcp_group": Mock(),
+        "get_tp_group": Mock(),
+    }
+    load_nodes("attention/sfa_v1.py", ["AscendSFAImpl"], ns, {"rebind_parallel_groups", HOOK})
+    ns["Base"] = ns["AscendSFAImpl"]
+    load_nodes("attention/context_parallel/sfa_cp.py", ["AscendSFADCPImpl"], ns, {"rebind_parallel_groups"})
+    impl = ns["AscendSFADCPImpl"]()
+    impl._refresh_dcp_group = Mock()
+    impl._parallel_o_proj = SimpleNamespace(bind_parallel_groups=Mock(), reset_inference_state=Mock())
+    impl.preprocess_type = None
+    impl.topk_indices_buffer = torch.ones(2)
+    impl.rebind_parallel_groups()
+    impl._refresh_dcp_group.assert_called_once_with()
+    impl._parallel_o_proj.bind_parallel_groups.assert_called_once_with(
+        group=ns["get_pcp_group"].return_value, tp_group=ns["get_tp_group"].return_value
+    )
+    assert (impl.topk_indices_buffer == 1).all()
+    impl.reset_inference_state()
+    impl._parallel_o_proj.reset_inference_state.assert_called_once_with()
+    assert (impl.topk_indices_buffer == -1).all()
+    assert impl._refresh_dcp_group.call_count == 1
 
 
 def test_module_dispatch_refills_mxfp_scale_cache_once(monkeypatch):
@@ -1537,7 +1578,7 @@ def test_module_dispatch_refills_mxfp_scale_cache_once(monkeypatch):
         "attention/attention_c8_mxfp.py",
         ["AscendC8MXFPAttentionBackendImpl"],
         impl_ns,
-        {"restore_kv_cache_after_snapshot_restore"},
+        {"refresh_kv_cache_constants"},
     )
     backend.AscendC8MXFPAttentionBackendImpl = impl_ns["AscendC8MXFPAttentionBackendImpl"]
     monkeypatch.setitem(sys.modules, path, backend)

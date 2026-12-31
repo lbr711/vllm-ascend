@@ -344,7 +344,7 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             and num_rows >= MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK * self.tp_size
         )
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def reset_inference_state(self) -> None:
         # Recapture rebuilds per-draft-step buffers using the restored slot mappings.
         self._metadata_buffers.clear()
         self._write_metadata_buffers.clear()
@@ -895,7 +895,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         else:
             self._head_weight_f32.copy_(head_weight)
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def reset_inference_state(self) -> None:
         if self.topk_indices_buffer is not None:
             self.topk_indices_buffer.fill_(-1)
 

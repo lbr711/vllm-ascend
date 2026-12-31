@@ -133,7 +133,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         return cached[1]
 
     @torch.inference_mode()
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def reset_inference_state(self) -> None:
         # Snapshot restore starts idle. Retain graph-visible buffers in place,
         # but discard lazy address tables whose Python is_initialized survived.
         self.num_accepted_tokens_gpu.fill_(1)

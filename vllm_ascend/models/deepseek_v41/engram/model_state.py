@@ -123,7 +123,7 @@ class EngramModelState(AscendModelState):
             if replay.first_swa_builder is not None:
                 yield replay.first_swa_builder[2]
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def reset_inference_state(self) -> None:
         # prepare_attn lazily derives the device group IDs from the cache specs.
         self._replay_groups = None
         self._engram_inputs = None

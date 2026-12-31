@@ -766,7 +766,7 @@ class AscendKimiDSAAttention(AscendKimiMLAAttention):
                 )
             self.impl.g_proj = self.g_proj
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
+    def rebind_parallel_groups(self) -> None:
         if isinstance(getattr(self, "g_proj", None), HeadParallelColumnLinear):
             # begin_gate closes over the original group, not just the projection.
             group = get_gproj_tp_group()

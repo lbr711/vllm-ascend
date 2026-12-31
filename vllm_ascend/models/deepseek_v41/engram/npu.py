@@ -437,25 +437,31 @@ class SharedUvaBuffer:
             self.shm = None
 
 
-def restore_host_uva_tables(group, *tables):
-    """Resolve worker-local host mappings after runtime and group restoration."""
-    if group is not None:
-        restored_group = get_engram_dp_group()
-        if restored_group is None or restored_group.ranks != group.ranks:
-            raise RuntimeError("Engram sharing group changed during container snapshot restore")
-        group = restored_group
+def rebind_uva_group(group, *tables):
+    """Reconnect the same local sharing group without querying device addresses."""
+    if group is None:
+        return None
+    current = get_engram_dp_group()
+    if current is None or current.ranks != group.ranks:
+        raise RuntimeError("Engram sharing group changed during UVA group rebind")
+    for table in tables:
+        if isinstance(table, SharedUvaBuffer):
+            table.group = current
+    return current
+
+
+def refresh_host_uva_pointers(*tables) -> None:
+    """Resolve worker-local device addresses for registered host tables in place."""
     for table in tables:
         if table is None:
             continue
-        if isinstance(table, SharedUvaBuffer):
-            table.group = group
         tensor = table.tensor
         if tensor is None or tensor.data_ptr() != table.pointer.value:
             raise RuntimeError("Host UVA table no longer aliases its registered memory")
         address = ctypes.c_void_p()
         rc = table.lib.aclrtHostGetDevicePointer(table.pointer, ctypes.byref(address), 0)
         if rc or not address.value:
-            raise RuntimeError(f"aclrtHostGetDevicePointer failed during container snapshot restore: rc={rc}")
+            raise RuntimeError(f"aclrtHostGetDevicePointer failed during UVA pointer refresh: rc={rc}")
         # The owning module and the lookup kernel must keep the same tensor.
         table.ptrs.copy_(
             torch.tensor(
@@ -464,4 +470,3 @@ def restore_host_uva_tables(group, *tables):
                 device="cpu",
             )
         )
-    return group

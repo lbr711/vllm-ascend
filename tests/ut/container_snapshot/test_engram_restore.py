@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tests.ut.container_snapshot.test_baseline_restore import HOOK, load_nodes
+from tests.ut.container_snapshot.test_baseline_restore import load_nodes
 from tests.ut.container_snapshot.test_tensor_inventory import checkpoint_namespace
 from vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory import (
     capture_tensor_inventory,
@@ -36,7 +36,7 @@ def hooks():
         ["_iter_modules_and_impls", "reset_modules_runtime_state"],
         ns,
     )
-    load_nodes("models/deepseek_v41/engram/npu.py", ["restore_host_uva_tables"], ns)
+    load_nodes("models/deepseek_v41/engram/npu.py", ["rebind_uva_group", "refresh_host_uva_pointers"], ns)
     for path, cls in (
         ("deepseek_v41/engram/embedding", "AscendParallelEngramEmbedding"),
         ("deepseek_v41/model", "DeepseekV41Model"),
@@ -47,7 +47,13 @@ def hooks():
             f"models/{path}.py",
             [cls],
             ns,
-            methods=[HOOK, "snapshot_pointer_tensors", "snapshot_shared_engram_parameters"],
+            methods=[
+                "rebind_parallel_groups",
+                "refresh_device_pointers",
+                "reset_inference_state",
+                "snapshot_pointer_tensors",
+                "snapshot_shared_engram_parameters",
+            ],
         )
     return ns
 
@@ -87,7 +93,11 @@ def test_host_table_address_rebuilt_in_place(hooks, monkeypatch, ple, shared):
         output._obj.value = device_base
         return 0
 
-    table.lib = SimpleNamespace(aclrtHostGetDevicePointer=query)
+    table.lib = SimpleNamespace(aclrtHostGetDevicePointer=Mock(side_effect=query))
+    layer.rebind_parallel_groups()
+    table.lib.aclrtHostGetDevicePointer.assert_not_called()
+    if shared:
+        assert layer._shared_group is table.group is group
     capture_tensor_inventory(layer)
     assert list(inventory_tensors(layer).values()) == [layer.constant]
     for device_base in (4096, 8192):
@@ -100,6 +110,16 @@ def test_host_table_address_rebuilt_in_place(hooks, monkeypatch, ple, shared):
     table.lib.aclrtHostGetDevicePointer = lambda *_: 1
     with pytest.raises(RuntimeError, match="aclrtHostGetDevicePointer"):
         hooks["reset_modules_runtime_state"]((layer,))
+
+
+def test_uva_group_change_stops_before_pointer_refresh(hooks, monkeypatch):
+    layer = _embedding(hooks)
+    layer._shared_group = SimpleNamespace(ranks=[0, 1])
+    monkeypatch.setitem(hooks, "get_engram_dp_group", lambda: SimpleNamespace(ranks=[0, 2]))
+    layer.refresh_device_pointers = Mock()
+    with pytest.raises(RuntimeError, match="Engram sharing group changed"):
+        hooks["reset_modules_runtime_state"]((layer,))
+    layer.refresh_device_pointers.assert_not_called()
 
 
 def _shared_model(hooks, group, weight, scale=None):
@@ -267,11 +287,15 @@ def test_restore_engram_recapture_inputs_and_events(hooks):
     model = hooks["DeepseekV41Model"]()
     model.has_engram = True
     model._engram_graph_events = {3: object()}
-    model._engram_prepare_stream = model._engram_capture_stream = model._engram_capture_events = object()
+    prepare_stream = model._engram_prepare_stream = object()
+    capture_stream = model._engram_capture_stream = object()
+    capture_events = model._engram_capture_events = (object(), {0: object()})
     values = torch.ones(3, 4)
     mask = torch.ones(3, dtype=torch.bool)
     model._engram_input_buffers = ({0: values}, mask)
     hooks["reset_modules_runtime_state"]((model,))
     assert not model._engram_graph_events
-    assert model._engram_prepare_stream is model._engram_capture_stream is model._engram_capture_events is None
+    assert model._engram_prepare_stream is prepare_stream
+    assert model._engram_capture_stream is capture_stream
+    assert model._engram_capture_events is capture_events
     assert not values.any() and not mask.any()
