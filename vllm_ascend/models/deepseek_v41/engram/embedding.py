@@ -240,6 +240,18 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             raise ValueError("Container snapshots do not support local shared Engram VMM mappings")
         return tuple(table.ptrs for table in (self._codes_uva, self._scales_uva) if table is not None)
 
+    def snapshot_shared_engram_parameters(self):
+        """The local group leader owns checkpoint I/O for each shared shard."""
+        shared = []
+        for name, attr in _HOST_OFFLOAD_PARAMS:
+            table = getattr(self, attr)
+            if isinstance(table, SharedUvaBuffer):
+                param = getattr(self, name)
+                if table.tensor is None or param.data_ptr() != table.tensor.data_ptr():
+                    raise RuntimeError(f"Engram {name} no longer aliases shared host memory")
+                shared.append(param)
+        return self._shared_group, shared
+
     def reset_runtime_state_after_snapshot_restore(self) -> None:
         self._shared_group = restore_host_uva_tables(self._shared_group, self._codes_uva, self._scales_uva)
 

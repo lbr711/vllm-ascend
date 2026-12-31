@@ -20,8 +20,8 @@ def dump_state_dict(model: nn.Module, path: str) -> None:
     has_inventory = hasattr(model, "_snapshot_tensor_paths")
     if has_inventory:
         from vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory import (
-            inventory_state,
-            validate_inventory,
+            checkpoint_state,
+            validate_checkpoint,
         )
 
     # Keep the lock file: unlinking it could let writers lock different inodes.
@@ -30,9 +30,7 @@ def dump_state_dict(model: nn.Module, path: str) -> None:
         if os.path.exists(path):
             if has_inventory:
                 saved = torch.load(path, map_location="cpu", mmap=True)
-                if "inventory" not in saved or "state_dict" not in saved:
-                    raise ValueError(f"Checkpoint lacks tensor inventory; regenerate it in a new directory: {path}")
-                validate_inventory(model, saved["inventory"])
+                validate_checkpoint(model, saved, path)
             logger.debug(
                 "[snapshot][checkpoint] dump skipped: path=%s reason=already_exists",
                 path,
@@ -40,9 +38,7 @@ def dump_state_dict(model: nn.Module, path: str) -> None:
             return
 
         start = time.time()
-        state = model.state_dict()
-        if has_inventory:
-            state = {"state_dict": state, "inventory": inventory_state(model)}
+        state = checkpoint_state(model) if has_inventory else model.state_dict()
         torch.save(state, path)
     gc.collect()
     torch.npu.empty_cache()
@@ -65,9 +61,36 @@ def dump_state_dict(model: nn.Module, path: str) -> None:
 
 @torch.inference_mode()
 def restore_state_dict(model: nn.Module, path: str, label: str) -> None:
+    shared = getattr(model, "_snapshot_shared_engram", None)
+    if shared is None:
+        _restore_state_dict(model, path, label)
+        return
+
+    from vllm.distributed import get_engram_dp_group
+
+    group = get_engram_dp_group()
+    if group is None or tuple(group.ranks) != shared.ranks or group.rank_in_group != shared.rank_in_group:
+        raise RuntimeError("Engram sharing group changed during container snapshot restore")
+
+    # Peers must not read shared weights before the leader finishes copying them.
+    # Report local failures to the group so other ranks do not wait indefinitely.
+    error = None
+    try:
+        _restore_state_dict(model, path, label)
+    except Exception as exc:
+        error = exc
+    errors = [None] * group.world_size
+    torch.distributed.all_gather_object(errors, repr(error) if error is not None else None, group=group.cpu_group)
+    if error is not None:
+        raise error
+    if any(errors):
+        raise RuntimeError(f"Engram shared checkpoint restore failed: {errors}")
+
+
+def _restore_state_dict(model: nn.Module, path: str, label: str) -> None:
     has_inventory = hasattr(model, "_snapshot_tensor_paths")
     if has_inventory:
-        from vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory import validate_inventory
+        from vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory import validate_checkpoint
 
     if not os.path.exists(path):
         logger.error(
@@ -81,10 +104,13 @@ def restore_state_dict(model: nn.Module, path: str, label: str) -> None:
     state_dict = torch.load(path, map_location="cpu", mmap=True)
     inventory = None
     if has_inventory:
-        if "inventory" not in state_dict or "state_dict" not in state_dict:
-            raise ValueError(f"Checkpoint lacks tensor inventory; regenerate it in a new directory: {path}")
+        destinations = validate_checkpoint(model, state_dict, path)
         inventory = state_dict["inventory"]
-        destinations = validate_inventory(model, inventory)
+        shared = model._snapshot_shared_engram
+        if shared is not None and shared.rank_in_group != 0 and "omitted_shared_parameters" not in state_dict:
+            # Legacy full peer files are readable, but only the leader can refill the shared storage.
+            for name in shared.names:
+                del state_dict["state_dict"][name]
         state_dict = state_dict["state_dict"]
     restored = 0
     parameters = dict(model.named_parameters())

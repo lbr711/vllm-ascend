@@ -403,7 +403,9 @@ def checkpoint_namespace():
         "copy_checkpoint_tensor": lambda dst, src: dst.copy_(src),
     }
     return load_nodes(
-        "container_snapshot/model_runner_lifecycle/module_lifecycle.py", ["dump_state_dict", "restore_state_dict"], ns
+        "container_snapshot/model_runner_lifecycle/module_lifecycle.py",
+        ["dump_state_dict", "restore_state_dict", "_restore_state_dict"],
+        ns,
     )
 
 

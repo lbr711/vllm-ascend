@@ -196,7 +196,8 @@ def checkpoint_namespace(monkeypatch):
     monkeypatch.setattr(torch, "npu", Mock(), raising=False)
     source = ROOT / "vllm_ascend/container_snapshot/model_runner_lifecycle/module_lifecycle.py"
     tree = ast.parse(source.read_text())
-    tree.body = [node for node in tree.body if getattr(node, "name", "") in ("dump_state_dict", "restore_state_dict")]
+    names = ("dump_state_dict", "restore_state_dict", "_restore_state_dict")
+    tree.body = [node for node in tree.body if getattr(node, "name", "") in names]
     copies = []
 
     def copy(dst, src):
