@@ -222,6 +222,16 @@ class SFAPDRD2HConsumerWorker:
             self.engine = global_memfabric_te.get_transfer_engine(self.side_channel_host)
         return self.engine
 
+    def prepare_for_snapshot_restore(self) -> None:
+        if self.engine is None:
+            return
+        self.shutdown()
+        if self._mf_read_thread is not None and self._mf_read_thread.is_alive():
+            raise RuntimeError("SFAPD read thread did not stop before snapshot endpoint rebuild")
+        self._mf_read_thread = None
+        global_memfabric_te.reset(self.engine)
+        self.engine = None
+
     # ------------------------------------------------------------------
     # D side (kv_consumer) — this class is only instantiated for consumers;
     # Producers use :class:`SFAPDRD2HProducerWorker`.
@@ -503,6 +513,7 @@ class SFAPDRD2HConsumerWorker:
             block_size=self._copy_sfa_block_size,
             dspark_draft_kv_metadata=self.dspark_draft_kv_metadata,
             dspark_draft_blocks_by_req=self._dspark_draft_blocks_by_req,
+            dspark_context_receiver=self._dspark_context_receiver,
         )
 
     def _register_memfabric_pull(
@@ -599,6 +610,7 @@ class SFAPDRD2HConsumerWorker:
             side_channel_port=self.side_channel_port,
             engine=self.engine,
             state=read_state,
+            host=self.side_channel_host,
         )
         self._mf_read_thread.start()
         if not self._mf_read_thread.ready_event.wait(timeout=CONNECTOR_THREAD_STARTUP_TIMEOUT_SECONDS):
@@ -664,11 +676,6 @@ class SFAPDRD2HProducerWorker:
             raise RuntimeError(
                 "SfaRemoteD2HConnector P side supports MemFabric pull only (set transfer_backend=memfabric)."
             )
-        global_memfabric_te.configure(
-            role=MEMFABRIC_ROLE_PREFILL,
-            device_id=torch.npu.current_device(),
-            transfer_protocol=_resolve_memfabric_transfer_protocol(vllm_config),
-        )
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.engine_id = engine_id
@@ -681,8 +688,7 @@ class SFAPDRD2HProducerWorker:
         self.side_channel_port = vllm_config.kv_transfer_config.kv_port + self.dp_rank * self.tp_size
         self.total_layers = vllm_config.model_config.get_num_layers(vllm_config.parallel_config)
         self.last_layer_idx = self.total_layers - 1
-        self.engine = global_memfabric_te.get_transfer_engine(self.side_channel_host)
-        self.te_rpc_port = self.engine.get_rpc_port()
+        self.init_transfer_engine()
         self.kv_cache_specs = [group_spec.kv_cache_spec for group_spec in self.kv_cache_config.kv_cache_groups]
         self.block_size = [spec.block_size for spec in self.kv_cache_specs]
         self.num_kv_cache_groups = len(self.kv_cache_specs)
@@ -707,6 +713,25 @@ class SFAPDRD2HProducerWorker:
         self.dspark_draft_layer_names: tuple[str, ...] = ()
         self.dspark_draft_kv_metadata: dict[str, DraftKVCacheMetadata] = {}
         self._active_dspark_requests: dict[str, Any] = {}
+
+    def init_transfer_engine(self) -> None:
+        global_memfabric_te.configure(
+            role=MEMFABRIC_ROLE_PREFILL,
+            device_id=torch.npu.current_device(),
+            transfer_protocol=_resolve_memfabric_transfer_protocol(self.vllm_config),
+        )
+        self.engine = global_memfabric_te.get_transfer_engine(self.side_channel_host)
+        self.te_rpc_port = self.engine.get_rpc_port()
+
+    def prepare_for_snapshot_restore(self) -> None:
+        if self.engine is None:
+            return
+        self.shutdown()
+        if self.kv_send_layer_thread is not None and self.kv_send_layer_thread.is_alive():
+            raise RuntimeError("SFAPD send thread did not stop before snapshot endpoint rebuild")
+        self.kv_send_layer_thread = None
+        global_memfabric_te.reset(self.engine)
+        self.engine = None
 
     def get_finished(self, finished_req_ids: set[str] | None = None) -> tuple[set[str], set[str]]:
         return set(), set()

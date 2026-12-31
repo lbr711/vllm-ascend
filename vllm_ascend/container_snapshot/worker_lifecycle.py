@@ -18,6 +18,7 @@ from vllm.utils.network_utils import get_distributed_init_method, get_ip
 from vllm_ascend.container_snapshot.distributed import cleanup_dist_env_for_snapshot, snapshot_hccl_teardown
 from vllm_ascend.container_snapshot.model_runner_lifecycle.checkpoint import dump_model_runner
 from vllm_ascend.container_snapshot.model_runner_lifecycle.restore import restore_model_runner
+from vllm_ascend.container_snapshot.model_runner_lifecycle.runtime_inventory import capture_runtime_tensors
 from vllm_ascend.distributed.parallel_state import destroy_ascend_model_parallel
 
 _ACL_RT_LIB: CDLL | None = None
@@ -77,6 +78,7 @@ def suspend_worker(worker, model_save_path: str | None = None) -> None:
     steps = (
         ("dump_model_checkpoint", lambda: dump_model_runner(worker.model_runner, model_save_path)),
         ("synchronize_npu", torch.npu.synchronize),
+        ("capture_runtime_tensors", lambda: capture_runtime_tensors(worker.model_runner)),
         ("collect_garbage", gc.collect),
         ("lock_snapshot_process", lambda: _call_aclrt_snapshot_api(worker, "aclrtSnapShotProcessLock")),
         ("snapshot_process_backup", lambda: _call_aclrt_snapshot_api(worker, "aclrtSnapShotProcessBackup")),
@@ -198,7 +200,9 @@ def _rebuild_parallel_groups(worker) -> None:
 
         from vllm_ascend.distributed.parallel_state import get_mc2_group
         from vllm_ascend.ops.fused_moe.moe_comm_method import _MoECommMethods
+        from vllm_ascend.ops.snapshot_mmrs import refresh_mmrs_tp_group
 
+        refresh_mmrs_tp_group()
         moe_comm_methods_and_dispatchers = []
         for comm_method in _MoECommMethods.values():
             moe_config = getattr(comm_method, "moe_config", None)

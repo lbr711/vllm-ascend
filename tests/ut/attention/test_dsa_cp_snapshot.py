@@ -7,6 +7,8 @@ import torch
 from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPImpl, AscendDSAPCPMetadataBuilder
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import SMLA_DEFAULT_SINK_VALUE, AscendSFAImpl, AscendSFAMetadataBuilder
+from vllm_ascend.container_snapshot.model_runner_lifecycle.restore import _reset_metadata_builders
+from vllm_ascend.container_snapshot.model_runner_lifecycle.runtime_inventory import metadata_builders
 
 
 def test_smla_sinks_restored_in_place():
@@ -27,16 +29,15 @@ def test_smla_sinks_restored_in_place():
         assert state.sinks.data_ptr() == address
 
 
-@pytest.mark.parametrize(
-    "hook", ["reset_runtime_state_after_snapshot_restore", "restore_constants_after_snapshot_restore"]
-)
-def test_pcp_builder_restores_local_and_global_metadata(hook):
+def test_pcp_builder_restores_local_and_global_metadata():
     builder = AscendDSAPCPMetadataBuilder.__new__(AscendDSAPCPMetadataBuilder)
-    builder._global_metadata_builder = Mock()
-    with patch.object(AscendDSAMetadataBuilder, hook) as local:
-        getattr(builder, hook)()
+    builder._global_metadata_builder = Mock(spec=AscendDSAMetadataBuilder)
+    group = SimpleNamespace(metadata_builders=[builder, builder])
+    runner = SimpleNamespace(attn_groups=[[group]], speculator=None, model_state=None)
+    with patch.object(AscendDSAMetadataBuilder, "reset_runtime_state_after_snapshot_restore") as local:
+        _reset_metadata_builders(list(metadata_builders(runner)))
     local.assert_called_once_with()
-    getattr(builder._global_metadata_builder, hook).assert_called_once_with()
+    builder._global_metadata_builder.reset_runtime_state_after_snapshot_restore.assert_called_once_with()
 
 
 @pytest.mark.parametrize("impl_cls", [AscendDSAPCPImpl, AscendSFAImpl])

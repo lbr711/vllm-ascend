@@ -87,6 +87,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
     """Build GDN RecoverSSM metadata without inheriting the KDA builder."""
 
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+    snapshot_tensor_fields = ("_ones",)
 
     # TODO: Remove this temporary compatibility binding once the pinned vLLM
     # includes #61309 or equivalent native GDN RecoverSSM metadata support.
@@ -107,6 +108,10 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         )
         self._context: GDNRecoverSSMCommitContext | None = None
         self._capturing = False
+
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        super().reset_runtime_state_after_snapshot_restore()
+        self._context = None
 
     def build(
         self,

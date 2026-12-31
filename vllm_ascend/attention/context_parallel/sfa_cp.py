@@ -19,6 +19,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     _index_select_kv_blocks,
     as_byte_view,
+    build_sfa_dcp_collective_rank_order,
     build_sfa_dcp_compact_kv_metadata,
     build_sfa_dcp_replicated_block_table,
     build_sfa_dcp_replicated_slot_mapping,
@@ -99,6 +100,8 @@ class AscendSFADCPMetadataBuilder(
     DCPMetadataBuilderMixin,
     AscendSFAMetadataBuilder,
 ):
+    snapshot_tensor_fields = ("arange_buffer",)
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -165,22 +168,7 @@ class AscendSFADCPMetadataBuilder(
             dtype=torch.int32,
             device=device,
         )
-        dcp_group = get_dcp_group()
-        collective_ranks = sorted(dcp_group.ranks)
-        # ``dcp_group.ranks`` is in logical PCP-first DCP order, but
-        # ``torch.distributed.new_group`` sorts its global ranks and AllGather
-        # writes payload segments in that ProcessGroup order. For example,
-        # with PCP=2, TP=4, and DCP=8:
-        #   logical DCP ranks:       [0, 4, 1, 5, 2, 6, 3, 7]
-        #   AllGather segment ranks: [0, 1, 2, 3, 4, 5, 6, 7]
-        # Logical DCP rank positions therefore address gathered segments
-        # [0, 4, 1, 5, 2, 6, 3, 7]. Store this permutation for block-table
-        # offsets so the large gathered KV tensor can stay in HCCL order.
-        self.dcp_collective_rank_order = torch.tensor(
-            [collective_ranks.index(rank) for rank in dcp_group.ranks],
-            dtype=torch.int32,
-            device=device,
-        )
+        self.dcp_collective_rank_order = build_sfa_dcp_collective_rank_order(get_dcp_group().ranks, device)
         self.slot_mapping_replicated_view_buf: torch.Tensor = torch.empty(
             (max_num_input_tokens,),
             dtype=torch.int32,
@@ -189,19 +177,8 @@ class AscendSFADCPMetadataBuilder(
 
     def reset_runtime_state_after_snapshot_restore(self) -> None:
         super().reset_runtime_state_after_snapshot_restore()
-        self.arange_buffer = torch.arange(
-            self.arange_buffer.numel(),
-            dtype=torch.int32,
-            device=self.device,
-        )
-        dcp_group = get_dcp_group()
-        collective_ranks = sorted(dcp_group.ranks)
         self.dcp_collective_rank_order.copy_(
-            torch.tensor(
-                [collective_ranks.index(rank) for rank in dcp_group.ranks],
-                dtype=self.dcp_collective_rank_order.dtype,
-                device=self.dcp_collective_rank_order.device,
-            )
+            build_sfa_dcp_collective_rank_order(get_dcp_group().ranks, self.dcp_collective_rank_order.device)
         )
 
     def _get_dcp_local_seq_lens(self, seq_lens: torch.Tensor) -> torch.Tensor:

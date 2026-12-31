@@ -179,16 +179,69 @@ def _get_non_redundant_cache_slot_pairs(
 #        + (pp_rank + pcp_rank) * tp_size + tp_rank
 D2RH_ZMQ_PORT_BASE = 38100
 SCHEDULER_READY_ZMQ_PORT_BASE = 38200
+LISTENER_POLL_MS = 100
+LISTENER_TIMEOUT_SECONDS = 10
 
 
-class HostListeningThread(threading.Thread):
+class _D2RHListener(threading.Thread):
+    """Keep the blocking ROUTER loop unless snapshot restore must rebind it."""
+
+    def __init__(self, name: str, port: int, snapshot_enabled: bool):
+        super().__init__(daemon=True, name=name)
+        self.host_ip = get_ip()
+        self._port = port
+        self._stop_event = threading.Event() if snapshot_enabled else None
+        self._ready = threading.Event()
+        self._startup_error: Exception | None = None
+
+    def start_after_restore(self, local_ip: str) -> None:
+        self.host_ip = local_ip
+        self.start()
+        if not self._ready.wait(LISTENER_TIMEOUT_SECONDS):
+            self.stop_for_snapshot()
+            raise RuntimeError(f"Timed out binding {self.name} on {local_ip}:{self._port}")
+        if self._startup_error is not None:
+            self.stop_for_snapshot()
+            raise RuntimeError(f"Failed to bind {self.name} on {local_ip}:{self._port}") from self._startup_error
+
+    def run(self) -> None:
+        try:
+            path = make_zmq_path("tcp", self.host_ip, self._port)
+            logger.info("Starting %s listener on path: %s", self.name, path)
+            with zmq_ctx(zmq.ROUTER, path) as sock:
+                self._ready.set()
+                self.run_busy_loop(sock)
+        except Exception as exc:
+            self._startup_error = exc
+            self._ready.set()
+            logger.exception("%s listener failed", self.name)
+
+    def _wait_for_message(self, sock: zmq.Socket) -> bool:
+        if self._stop_event is None:
+            return True
+        while not self._stop_event.is_set():
+            if sock.poll(LISTENER_POLL_MS, zmq.POLLIN):
+                return True
+        return False
+
+    def stop_for_snapshot(self) -> None:
+        if self._stop_event is None:
+            raise RuntimeError("D2RH listener shutdown requires snapshot support")
+        self._stop_event.set()
+        self.join(timeout=LISTENER_TIMEOUT_SECONDS)
+        if self.is_alive():
+            raise RuntimeError(f"{self.name} did not stop before snapshot endpoint rebuild")
+
+
+class HostListeningThread(_D2RHListener):
     def __init__(
         self,
         all_requests: set[str],
         decode_tp_size: int,
         scheduler_ready_port: int,
+        snapshot_enabled: bool = False,
     ):
-        super().__init__(daemon=True, name="HostListeningThread")
+        super().__init__("HostListeningThread", scheduler_ready_port, snapshot_enabled)
         self.port_send_num: dict[str, int] = {}
         self.all_requests = all_requests
         self.decode_tp_size = max(decode_tp_size, 1)
@@ -198,7 +251,6 @@ class HostListeningThread(threading.Thread):
         self.task_tracker = KVCacheTaskTracker()
         self.ready_request: set[str] = set()
         self.ready_lock = threading.Lock()
-        self.host_ip = get_ip()
         self.encoder = msgspec.msgpack.Encoder()
         self.decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
         self.remote_sockets_lock = threading.Lock()
@@ -218,22 +270,9 @@ class HostListeningThread(threading.Thread):
         """
         return self.task_tracker.get_and_clear_finished_requests()
 
-    def run(self):
-        """Run the thread to handle KV cache transfer requests."""
-        try:
-            # Each rank listens on its own endpoint to avoid routing metadata
-            # requests through a shared scheduler socket.
-            handshake_port = self.scheduler_ready_port
-            path = make_zmq_path("tcp", self.host_ip, handshake_port)
-            logger.info("Starting scheduler ready listener on path: %s", path)
-            with zmq_ctx(zmq.ROUTER, path) as sock:  # type: ignore
-                self.run_busy_loop(sock)
-        except Exception as e:
-            logger.exception("Mooncake KVCacheSendingThread exception: %s", e)
-
     def run_busy_loop(self, sock: zmq.Socket):  # type: ignore
         decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
-        while True:
+        while self._wait_for_message(sock):
             try:
                 frames = sock.recv_multipart()
                 if len(frames) < 2:
@@ -724,7 +763,7 @@ class D2RHCPUCacheManager:
             )
 
 
-class D2RHThread(threading.Thread):
+class D2RHThread(_D2RHListener):
     def __init__(
         self,
         cpu_kv_caches_base_addr: list[list[int]],
@@ -740,7 +779,8 @@ class D2RHThread(threading.Thread):
         scheduler_ready_port: int,
         tp_rank: int = 0,
     ):
-        super().__init__(daemon=True, name=f"D2RHThread-TP{tp_rank}")
+        super().__init__(f"D2RHThread-TP{tp_rank}", d2rh_handshake_port, vllm_config.snapshot_config is not None)
+        self._listener = threading.Thread(target=super().run, name=f"D2RH-ZMQListener-TP{tp_rank}", daemon=True)
         self.cpu_kv_caches_base_addr = cpu_kv_caches_base_addr
         self.cpu_block_len_per_addr = cpu_block_len_per_addr
         self.cpu_block_stride_per_addr = cpu_block_stride_per_addr
@@ -786,7 +826,6 @@ class D2RHThread(threading.Thread):
         self.encoder = msgspec.msgpack.Encoder()
         self.decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
         self.engine = engine
-        self.host_ip = get_ip()
         self.cpu_kvcache_manager = cpu_kvcache_manager
         self.remote_local_block_map = remote_local_block_map
         self.vllm_config = vllm_config
@@ -800,37 +839,33 @@ class D2RHThread(threading.Thread):
         self.request_queue.put(kwargs)
 
     def run(self) -> None:
-        try:
-            path = make_zmq_path("tcp", self.host_ip, self.d2rh_handshake_port)
-
-            def zmq_listener_worker() -> None:
-                try:
-                    with zmq_ctx(zmq.ROUTER, path) as sock:  # type: ignore
-                        self.run_busy_loop(sock)
-                except Exception as e:
-                    logger.exception("D2RH ZMQ listener crashed: %s", e)
-
-            threading.Thread(
-                target=zmq_listener_worker,
-                name=f"D2RH-ZMQListener-TP{self.tp_rank}",
-                daemon=True,
-            ).start()
-        except Exception as e:
-            logger.exception("Failed to initialize D2RH listener: %s", e)
-            return
-
+        self._listener.start()
         while True:
             request_data = self.request_queue.get()
             try:
-                if request_data is not None:
-                    if self.executor is None:
-                        self._handle_request_logged(request_data)
-                    else:
-                        self.executor.submit(self._handle_request_logged, request_data)
+                if request_data is None:
+                    return
+                if self.executor is None:
+                    self._handle_request_logged(request_data)
+                else:
+                    self.executor.submit(self._handle_request_logged, request_data)
             except Exception as e:
                 logger.exception("D2RH request processing failed: %s", e)
             finally:
                 self.request_queue.task_done()
+
+    def stop_for_snapshot(self) -> None:
+        # Stop admitting pulls before draining the queue and its optional executor.
+        assert self._stop_event is not None
+        self._stop_event.set()
+        self._listener.join(timeout=LISTENER_TIMEOUT_SECONDS)
+        if self._listener.is_alive():
+            raise RuntimeError("D2RH listener did not stop before snapshot endpoint rebuild")
+        self.request_queue.put(None)
+        super().stop_for_snapshot()
+        if self.executor is not None:
+            self.executor.shutdown(wait=True)
+        self.engine = None
 
     def _handle_request_logged(self, req_meta: dict[str, Any]) -> None:
         started_at = time.perf_counter()
@@ -852,7 +887,7 @@ class D2RHThread(threading.Thread):
 
     def run_busy_loop(self, sock: zmq.Socket) -> None:  # type: ignore[name-defined]
         decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
-        while True:
+        while self._wait_for_message(sock):
             try:
                 frames = sock.recv_multipart()
                 if len(frames) < 2:
@@ -1338,18 +1373,24 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
         self.cpu_block_len_per_addr = cpu_block_len_per_addr
         self.cpu_block_stride_per_addr = cpu_block_stride_per_addr
         self.cpu_block_size_scale = cpu_block_size_scale
-        self.cpu_te_rpc_port = cpu_te_rpc_port
         self.cpu_kvcache_manager = cpu_kvcache_manager
         self.remote_local_block_map = remote_local_block_map
         self._h2d_remote_request_ids: dict[str, str] = {}
         self.log_full_block_map = bool(
             self.vllm_config.kv_transfer_config.get_from_extra_config("d2rh_log_full_block_map", True)
         )
-        self.cpu_host = get_ip()
-        self.kv_caches_base_addr[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = cpu_kv_caches_base_addr
+        self.bind_cpu_staging(get_ip(), cpu_te_rpc_port)
+
+    def bind_cpu_staging(self, local_ip: str, cpu_te_rpc_port: int) -> None:
+        """Install the synthetic CPU peer after V1 rotates the worker's metadata."""
+        self.cpu_host = local_ip
+        self.cpu_te_rpc_port = cpu_te_rpc_port
+        self.kv_caches_base_addr[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = self.cpu_kv_caches_base_addr
         self.remote_te_port[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = cpu_te_rpc_port
-        self.remote_block_size_scale[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = cpu_block_size_scale
-        self.remote_block_stride_per_addr[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = cpu_block_stride_per_addr
+        self.remote_block_size_scale[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = self.cpu_block_size_scale
+        self.remote_block_stride_per_addr[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = (
+            self.cpu_block_stride_per_addr
+        )
         self.remote_kv_group2layeridx[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = self.kv_group2layeridx
 
     def _transfer_kv_cache_all_groups(self, req_meta: dict[str, Any]) -> None:
@@ -1779,12 +1820,24 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             _, self._decode_hash_block_size = resolve_block_sizes(kv_cache_config, vllm_config)
         if self.kv_role == "kv_consumer":
             self.all_requests: set[str] = set()
-            self.listeningthread = HostListeningThread(
-                self.all_requests,
-                self._decode_tp_size,
-                get_scheduler_ready_zmq_port(vllm_config),
-            )
+            self.listeningthread = self._create_host_listener()
             self.listeningthread.start()
+
+    def _create_host_listener(self) -> HostListeningThread:
+        return HostListeningThread(
+            self.all_requests,
+            self._decode_tp_size,
+            get_scheduler_ready_zmq_port(self.vllm_config),
+            snapshot_enabled=self.vllm_config.snapshot_config is not None,
+        )
+
+    def rebuild_kv_transfer_endpoint(self, local_ip: str, new_engine_id: str | None = None) -> None:
+        super().rebuild_kv_transfer_endpoint(local_ip, new_engine_id)
+        self.local_host = local_ip
+        if self.kv_role == "kv_consumer":
+            self.listeningthread.stop_for_snapshot()
+            self.listeningthread = self._create_host_listener()
+            self.listeningthread.start_after_restore(local_ip)
 
     def _get_scheduler_block_size(self) -> int:
         for group in self.kv_cache_config.kv_cache_groups:
@@ -2284,6 +2337,7 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
         register_regions = self._get_register_regions(kv_caches)
         validate_register_region_count(register_regions)
         global_te.register_buffer(register_regions.ptrs, register_regions.lengths)
+        self._registered_regions = register_regions
 
         logger.debug(
             "Mooncake register kv caches metadata: kv_group2layeridx=%s, kv_caches_base_addr=%s, "
@@ -2513,8 +2567,26 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
         )
         return register_regions
 
-    def _create_recv_thread(self, ready_event: threading.Event) -> KVCacheRecvingThread:
-        self.d2rh_thread = D2RHThread(
+    def prepare_for_snapshot_restore(self) -> None:
+        if self.d2rh_thread is not None:
+            self.d2rh_thread.stop_for_snapshot()
+            self.d2rh_thread = None
+        super().prepare_for_snapshot_restore()
+
+    def rebuild_kv_transfer_endpoint(self, local_ip: str, new_engine_id: str | None = None) -> None:
+        if self._registered_regions is None:
+            raise RuntimeError("D2RH snapshot restore requires registered KV caches")
+        super().rebuild_kv_transfer_endpoint(local_ip, new_engine_id)
+        if self.kv_role == "kv_consumer":
+            self.xfer_handshake_metadata.engine_id = self.engine_id
+            self.xfer_handshake_metadata.local_ip = local_ip
+            self.xfer_handshake_metadata.te_rpc_port = self.te_rpc_port
+            self.kv_recv_thread.bind_cpu_staging(local_ip, self.te_rpc_port)
+            self.d2rh_thread = self._create_d2rh_thread()
+            self.d2rh_thread.start_after_restore(local_ip)
+
+    def _create_d2rh_thread(self) -> D2RHThread:
+        return D2RHThread(
             cpu_kv_caches_base_addr=self.cpu_kv_caches_base_addr,
             cpu_block_len_per_addr=self.cpu_block_len_per_addr,
             cpu_block_stride_per_addr=self.cpu_block_stride_per_addr,
@@ -2528,6 +2600,9 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
             scheduler_ready_port=get_scheduler_ready_zmq_port(self.vllm_config),
             tp_rank=self.tp_rank,
         )
+
+    def _create_recv_thread(self, ready_event: threading.Event) -> KVCacheRecvingThread:
+        self.d2rh_thread = self._create_d2rh_thread()
         self.d2rh_thread.start()
         return KVCacheRecvingThread(
             self.tp_rank,

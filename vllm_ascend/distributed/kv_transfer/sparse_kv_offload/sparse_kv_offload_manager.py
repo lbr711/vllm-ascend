@@ -569,7 +569,11 @@ class SparseKVOffloadManager:
         self.fused_overlap_plan_num_tokens = 0
         self.fused_overlap_plan_membership_map: torch.Tensor | None = None
         _sparse_kv_ops()
+        self._initialize_host_pool()
 
+    def _initialize_host_pool(self) -> None:
+        sparse_kv_offload_config = self.sparse_kv_offload_config
+        kv_cache_config = self.kv_cache_config
         dram_limit_bytes = int(sparse_kv_offload_config.dram_size_per_dp_GB * (1 << 30))
         planned_pool_size_bytes = get_sparse_kv_offload_cpu_pool_size_bytes(kv_cache_config)
         if planned_pool_size_bytes > dram_limit_bytes:
@@ -597,11 +601,41 @@ class SparseKVOffloadManager:
         config.scene = offload.Scene.SHARED
         config.store_url = resolve_sparse_kv_offload_store_url(
             self.sparse_kv_offload_config,
-            parallel_config.data_parallel_index,
+            self.vllm_config.parallel_config.data_parallel_index,
         )
-        assert offload.initialize(config) == 0, "Sparse KV offload offload.initialize failed."
+        if offload.initialize(config) != 0:
+            raise RuntimeError("Sparse KV offload offload.initialize failed.")
         self._d2h_init_state()
         self.tp_group.barrier()
+
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        """Recreate the idle SHARED pool after transport deregistration, before recapture."""
+        self.tp_group = get_tp_group()
+        # Peers must finish deregistering the old segments before TP0 releases them.
+        self.tp_group.barrier()
+        offload.uninitialize()
+        self.tp_group.barrier()
+        self._initialize_host_pool()
+        if self.tp_rank == 0:
+            # The runner, layers and connector retain these exact tensor objects.
+            # Rebind their storage without reading any bytes from the old mapping.
+            for k, v in zip(self.k_caches_cpu, self.v_caches_cpu, strict=True):
+                raw_k, raw_v = empty_aligned_int8_cpu_tensors([k.nbytes, v.nbytes])
+                k.set_(raw_k.view(k.dtype).view(k.shape))
+                v.set_(raw_v.view(v.dtype).view(v.shape))
+        self._bind_offload_buffers()
+        if self.use_fused_copy_sfa:
+            layers = self.vllm_config.compilation_config.static_forward_context
+            for name in self.offload_layer_names:
+                layers[name].impl.bind_copy_sfa_kv_cache(self, name)
+        if self.use_fused_overlap:
+            self.fused_overlap_plan_owner_layer_id = None
+            self.fused_overlap_plan_topk = None
+            self.fused_overlap_plan_num_tokens = 0
+            self.fused_overlap_plan_membership_map = None
+            if self.fused_overlap_membership_map is not None:
+                self.fused_overlap_membership_map = None
+                self.allocate_fused_overlap_membership_map(self.fused_overlap_membership_map_rows)
 
     def _warmup_external_lru_planner_threads(self) -> int:
         if not (self.use_fused_overlap and self.tp_rank == 0):
@@ -814,6 +848,9 @@ class SparseKVOffloadManager:
                 self.k_caches_cpu.append(cache_or_caches[OFFLOAD_K_CACHE_CPU_INDEX])
                 self.v_caches_cpu.append(cache_or_caches[OFFLOAD_V_CACHE_CPU_INDEX])
 
+        self._bind_offload_buffers()
+
+    def _bind_offload_buffers(self) -> None:
         kv_head_num = self.topk_buffers_k[0].size(-2)
         head_dim_k = self.topk_buffers_k[0].size(-1)
         head_dim_v = self.topk_buffers_v[0].size(-1)

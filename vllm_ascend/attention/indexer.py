@@ -39,6 +39,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     _index_select_kv_blocks,
     as_byte_view,
+    build_sfa_dcp_collective_rank_order,
     build_sfa_dcp_compact_kv_metadata,
     build_sfa_dcp_replicated_block_table,
     build_sfa_dcp_replicated_slot_mapping,
@@ -1378,14 +1379,20 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             device=device,
         )
         if self.use_sharded_dcp:
-            group = get_dcp_group()
-            collective_ranks = sorted(group.ranks)
-            self.dcp_collective_rank_order = torch.tensor(
-                [collective_ranks.index(rank) for rank in group.ranks], dtype=torch.int32, device=device
-            )
+            self.dcp_collective_rank_order = build_sfa_dcp_collective_rank_order(get_dcp_group().ranks, device)
         if self.use_pcp:
             self._pcp_indexer_slot_capacity = (
                 max_num_input_tokens * vllm_config.parallel_config.prefill_context_parallel_size
+            )
+
+    @property
+    def snapshot_tensor_fields(self) -> tuple[str, ...]:
+        return ("replicated_col_idx_buf",) if self.use_dcp or (self.use_sharded_dcp and self.use_pcp) else ()
+
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        if self.use_sharded_dcp and self.use_pcp:
+            self.dcp_collective_rank_order.copy_(
+                build_sfa_dcp_collective_rank_order(get_dcp_group().ranks, self.dcp_collective_rank_order.device)
             )
 
     @classmethod

@@ -163,11 +163,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         self.quant_type = routed_experts.quant_type
         self.routed_experts.router = router
 
-        self.moe_config.tp_group = get_tp_group()
-        self.moe_config.dp_group = get_dp_group()
-        if self.moe_config.ep_size > 1:
-            self.moe_config.ep_group = get_ep_group()
-            self.moe_config.mc2_group = get_mc2_group()
+        self._bind_parallel_groups()
 
         self.ascend_shared_experts = None
         if shared_experts is not None:
@@ -205,6 +201,19 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     expert_ids_per_ep_rank,
                     persistent=False,
                 )
+
+    def _bind_parallel_groups(self) -> None:
+        self.moe_config.tp_group = get_tp_group()
+        self.moe_config.dp_group = get_dp_group()
+        if self.moe_config.ep_size > 1:
+            self.moe_config.ep_group = get_ep_group()
+            self.moe_config.mc2_group = get_mc2_group()
+
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        # The comm-method registry retains only the last config per shape.
+        self._bind_parallel_groups()
+        if self.ascend_shared_experts is not None:
+            self.ascend_shared_experts.reset_runtime_state_after_snapshot_restore()
 
     def forward(
         self,

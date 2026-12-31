@@ -1717,6 +1717,20 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             # On capture this closes the auxiliary branch inside the graph.
             main.wait_stream(stream)
 
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        if not self.has_engram:
+            return
+        self._engram_graph_events.clear()
+        self._engram_prepare_stream = None
+        self._engram_capture_stream = None
+        self._engram_capture_events = None
+        # FULL graph priming reads these buffers without running a producer.
+        if self._engram_input_buffers is not None:
+            buffers, mask = self._engram_input_buffers
+            for buffer in buffers.values():
+                buffer.zero_()
+            mask.zero_()
+
     def retire_engram_lookups(self, *, reset_events=False):
         """Join preparation before input reuse, including skipped consumers."""
         if self.has_engram:

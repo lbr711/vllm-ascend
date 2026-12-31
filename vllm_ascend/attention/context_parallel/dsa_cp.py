@@ -88,13 +88,9 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
     _request_capacity_factor: ClassVar[int] = 2
     _global_metadata_builder_cls = dsa_v1.AscendDSAMetadataBuilder
 
-    def reset_runtime_state_after_snapshot_restore(self) -> None:
-        super().reset_runtime_state_after_snapshot_restore()
-        self._global_metadata_builder.reset_runtime_state_after_snapshot_restore()
-
-    def restore_constants_after_snapshot_restore(self) -> None:
-        super().restore_constants_after_snapshot_restore()
-        self._global_metadata_builder.restore_constants_after_snapshot_restore()
+    @property
+    def snapshot_metadata_builders(self):
+        return (self._global_metadata_builder,)
 
     def __init__(
         self,

@@ -1451,6 +1451,10 @@ class MooncakeLayerwiseConnectorWorker:
         kv_cfg = self.vllm_config.kv_transfer_config
         if kv_cfg is None or not (kv_cfg.is_kv_producer or kv_cfg.is_kv_consumer):
             return
+        if new_engine_id is not None:
+            self.engine_id = new_engine_id
+            self.local_engine_id = new_engine_id
+            kv_cfg.engine_id = new_engine_id
 
         # Create the replacement only after old transport finalization.
         self.engine = global_te.get_transfer_engine(local_ip, device_name=None)

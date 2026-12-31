@@ -212,6 +212,18 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
             and not kv_transfer_config.is_kv_producer
         )
 
+    @property
+    def snapshot_tensor_fields(self) -> tuple[str, ...]:
+        if self.use_fused_copy_sfa:
+            return ("copy_sfa_blocks", "copy_sfa_parts", "copy_sfa_token_bytes")
+        return ()
+
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        super().reset_runtime_state_after_snapshot_restore()
+        if self.use_fused_copy_sfa:
+            self.lim_last_prefix.zero_()
+            self.lim_last_cache.fill_(-1)
+
     def _init_copy_sfa_metadata_buffers(self, vllm_config, device) -> None:
         cfg = get_ascend_config().sparse_kv_offload_config
         requests = vllm_config.scheduler_config.max_num_seqs + 2
@@ -596,6 +608,20 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         self.selection_membership_map: torch.Tensor | None = None
         self.fused_overlap_last_req_ids: torch.Tensor | None = None
         self._fused_overlap_selection_capacity: tuple[int, int, int, int] | None = None
+
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        super().reset_runtime_state_after_snapshot_restore()
+        self._current_layer_name = None
+        self._copy_sfa_metadata = None
+        if self.use_fused_copy_sfa and not self.skip_topk:
+            self.lim_reuse_request_count = 0
+        if self._fused_overlap_selection_capacity is not None:
+            # Warmup already allocated these; recapture skips the allocation branch.
+            table = self.selection_kv_block_table
+            torch.arange(table.numel(), out=table.view(-1))
+            self.selection_kv_block_status.fill_(-1)
+            self.fused_overlap_last_req_ids.fill_(-1)
+            self.selection_membership_map = get_sparse_kv_offload_manager().fused_overlap_membership_map
 
     def _resolve_preprocess_type(self, act_dtype: torch.dtype) -> PreprocessType:
         if self.use_fused_copy_sfa and not get_ascend_config().sparse_kv_offload_config.keep_device_kv_cache:

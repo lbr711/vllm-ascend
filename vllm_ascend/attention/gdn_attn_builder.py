@@ -493,6 +493,16 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 (sequence_index_capacity + 1,), dtype=torch.int32, device=device
             )
 
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        # A matching layout or pointer signature does not imply valid device
+        # contents after restore. Rebuild both caches on their next use.
+        self._decode_layout_key = None
+        self._decode_layout_metadata = None
+        self._spec_state_view = None
+        if self.supports_update_block_table:
+            self.mamba_aligned_state_indices = None
+            self.graph_state_updater = type(self.graph_state_updater)()
+
     def _init_reorder_batch_threshold(
         self,
         reorder_batch_threshold: int | None = 1,

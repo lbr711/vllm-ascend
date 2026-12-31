@@ -120,6 +120,30 @@ def _make_common_metadata() -> SimpleNamespace:
     return metadata
 
 
+@pytest.mark.parametrize(
+    "pcp_size,dcp_size,sharded,expected_fields",
+    [
+        (1, 1, False, ()),
+        (1, 2, False, ("replicated_col_idx_buf",)),
+        (1, 2, True, ()),
+        (2, 2, True, ("replicated_col_idx_buf",)),
+    ],
+)
+def test_sfa_indexer_snapshot_uses_restored_dcp_group(pcp_size, dcp_size, sharded, expected_fields):
+    builder = _make_builder(pcp_size=pcp_size, dcp_size=dcp_size, sharded_dcp=sharded)
+    assert builder.snapshot_tensor_fields == expected_fields
+    assert all(isinstance(getattr(builder, name), torch.Tensor) for name in expected_fields)
+    with patch.object(indexer_module, "get_dcp_group", return_value=SimpleNamespace(ranks=[4, 0])) as get_group:
+        if sharded and pcp_size > 1:
+            order = builder.dcp_collective_rank_order
+            builder.reset_runtime_state_after_snapshot_restore()
+            assert builder.dcp_collective_rank_order is order
+            torch.testing.assert_close(order, torch.tensor([1, 0], dtype=torch.int32))
+        else:
+            builder.reset_runtime_state_after_snapshot_restore()
+            get_group.assert_not_called()
+
+
 def test_sfa_indexer_backend_contract():
     assert AscendSFAIndexerBackend.accept_output_buffer
     assert AscendSFAIndexerBackend.get_name() == "ASCEND_SFA_INDEXER"

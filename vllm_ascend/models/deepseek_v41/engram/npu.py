@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+from vllm.distributed import get_engram_dp_group
 from vllm.logger import logger
 
 from vllm_ascend.device.device_op import DeviceOperator
@@ -434,3 +435,33 @@ class SharedUvaBuffer:
         if self.shm is not None:
             self.shm.close()
             self.shm = None
+
+
+def restore_host_uva_tables(group, *tables):
+    """Resolve worker-local host mappings after runtime and group restoration."""
+    if group is not None:
+        restored_group = get_engram_dp_group()
+        if restored_group is None or restored_group.ranks != group.ranks:
+            raise RuntimeError("Engram sharing group changed during container snapshot restore")
+        group = restored_group
+    for table in tables:
+        if table is None:
+            continue
+        if isinstance(table, SharedUvaBuffer):
+            table.group = group
+        tensor = table.tensor
+        if tensor is None or tensor.data_ptr() != table.pointer.value:
+            raise RuntimeError("Host UVA table no longer aliases its registered memory")
+        address = ctypes.c_void_p()
+        rc = table.lib.aclrtHostGetDevicePointer(table.pointer, ctypes.byref(address), 0)
+        if rc or not address.value:
+            raise RuntimeError(f"aclrtHostGetDevicePointer failed during container snapshot restore: rc={rc}")
+        # The owning module and the lookup kernel must keep the same tensor.
+        table.ptrs.copy_(
+            torch.tensor(
+                [address.value + row * table.row_bytes for row in range(0, tensor.shape[0], CHUNK_ROWS)],
+                dtype=torch.int64,
+                device="cpu",
+            )
+        )
+    return group

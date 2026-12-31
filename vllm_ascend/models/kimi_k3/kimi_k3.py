@@ -766,6 +766,13 @@ class AscendKimiDSAAttention(AscendKimiMLAAttention):
                 )
             self.impl.g_proj = self.g_proj
 
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        if isinstance(getattr(self, "g_proj", None), HeadParallelColumnLinear):
+            # begin_gate closes over the original group, not just the projection.
+            group = get_gproj_tp_group()
+            self.g_proj.tp_group = group
+            self.impl.begin_gate = _make_dsa_gate_projection(self.g_proj, group, self.num_heads, self.v_head_dim)
+
 
 class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
     """Upstream Kimi decoder structure with Ascend attention backends."""
@@ -905,7 +912,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             return False
         if KimiOProjMMReduceScatterOp.unsupported_reason(o_proj) is not None:
             return False
-        o_proj.custom_op = KimiOProjMMReduceScatterOp(o_proj)
+        o_proj.custom_op = KimiOProjMMReduceScatterOp(o_proj, snapshot_enabled=vllm_config.snapshot_config is not None)
         if isinstance(self.self_attn, AscendKimiMLAAttention):
             # The MLA custom op writes into a caller-owned output buffer. Its
             # token dimension must match the fused projection's TP shard.

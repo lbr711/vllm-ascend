@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 import torch
 from typing_extensions import Self
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_etp_group, get_pp_group
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -131,6 +131,12 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
             self._dynamic_arg_dims = {
                 name: dims for name, dims in dynamic_arg_dims.items() if name != "query_start_loc"
             }
+
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        # Both device and host PLE embeddings retain their original ETP group.
+        for layer in self.layers[self.start_layer : self.end_layer]:
+            if layer.ple is not None:
+                layer.ple.ple_embedding.ngram_embedding.parallel_group = get_etp_group()
 
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)

@@ -94,6 +94,10 @@ def test_snapshot_suspend_runs_npu_snapshot_sequence(worker):
             side_effect=lambda: events.append("synchronize"),
         ) as synchronize,
         patch(
+            "vllm_ascend.container_snapshot.worker_lifecycle.capture_runtime_tensors",
+            side_effect=lambda _: events.append("capture"),
+        ) as capture,
+        patch(
             "vllm_ascend.container_snapshot.worker_lifecycle.gc.collect",
             side_effect=lambda: events.append("gc"),
         ) as collect,
@@ -108,6 +112,7 @@ def test_snapshot_suspend_runs_npu_snapshot_sequence(worker):
 
     dump_model.assert_called_once_with(worker.model_runner, "/tmp/model")
     synchronize.assert_called_once_with()
+    capture.assert_called_once_with(worker.model_runner)
     collect.assert_called_once_with()
     assert [call.args[1] for call in call_aclrt.call_args_list] == [
         "aclrtSnapShotProcessLock",
@@ -116,6 +121,7 @@ def test_snapshot_suspend_runs_npu_snapshot_sequence(worker):
     assert events == [
         "dump",
         "synchronize",
+        "capture",
         "gc",
         "aclrtSnapShotProcessLock",
         "aclrtSnapShotProcessBackup",

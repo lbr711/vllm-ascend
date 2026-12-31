@@ -13,6 +13,10 @@ from vllm_ascend.container_snapshot.model_runner_lifecycle.module_lifecycle impo
     restore_model_non_checkpoint_state,
     restore_state_dict,
 )
+from vllm_ascend.container_snapshot.model_runner_lifecycle.runtime_inventory import (
+    metadata_builders,
+    restore_runtime_tensors,
+)
 from vllm_ascend.ops.fused_moe.moe_utils import reset_moe_padding_cache_after_snapshot_restore
 from vllm_ascend.ops.rotary_embedding import reload_cos_and_sin_after_restore
 
@@ -50,6 +54,7 @@ def _restore_model_runner_runtime_state(runner) -> None:
     This includes global derived tensors, speculative-decoding state, attention
     metadata, runner input buffers, model-module runtime state, and block tables.
     """
+    restore_runtime_tensors(runner)
     reload_cos_and_sin_after_restore(runner.get_model())
     reset_moe_padding_cache_after_snapshot_restore()
     _reset_v2_runner_runtime_state(runner)
@@ -111,9 +116,6 @@ def _reset_block_tables(tables) -> None:
     # These tensors contain device addresses and layout constants, not request
     # data. Rebuild them instead of zeroing them like the block IDs above.
     tables.init_block_table_layout_tensors()
-    tables.dcp_sharded.copy_(
-        torch.tensor(tables._dcp_sharded, dtype=tables.dcp_sharded.dtype, device=tables.dcp_sharded.device)
-    )
 
 
 def _reset_speculator(speculator, target_model) -> None:
@@ -122,6 +124,8 @@ def _reset_speculator(speculator, target_model) -> None:
     from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
     from vllm.v1.worker.gpu.spec_decode.extract_hidden_states import ExtractHiddenStatesSpeculator
+    from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import MultiModuleMTPSpeculator
+    from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import StandaloneARSpeculator
     from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
 
     _reset_input_buffers(speculator.input_buffers)
@@ -140,55 +144,38 @@ def _reset_speculator(speculator, target_model) -> None:
         # the allocation contract so sharded sampling starts with fresh maps.
         speculator._init_draft_logits(target_model)
     speculator.input_batch = None
-    if isinstance(speculator, AutoRegressiveSpeculator):
-        speculator.input_buffers.seq_lens_cpu.zero_()
+    if isinstance(speculator, (AutoRegressiveSpeculator, MultiModuleMTPSpeculator)):
         speculator.current_draft_step.zero_()
         speculator.last_token_indices.zero_()
-    if isinstance(speculator, (TargetDependentARSpeculator, DFlashSpeculator, ExtractHiddenStatesSpeculator)):
+    if isinstance(speculator, StandaloneARSpeculator):
+        speculator.expanded_input_ids.zero_()
+        speculator.expanded_positions.zero_()
+    if isinstance(speculator, (TargetDependentARSpeculator, MultiModuleMTPSpeculator)):
+        speculator.input_buffers.seq_lens_cpu.zero_()
         speculator.hidden_states.zero_()
-    if isinstance(speculator, TargetDependentARSpeculator):
-        speculator.sample_src_positions.zero_()
         if speculator.inputs_embeds is not None:
             speculator.inputs_embeds.zero_()
+    if isinstance(speculator, TargetDependentARSpeculator):
+        speculator.sample_src_positions.zero_()
+    if isinstance(speculator, MultiModuleMTPSpeculator):
+        speculator.draft_input_id_overrides.fill_(-1)
+    if isinstance(speculator, (DFlashSpeculator, ExtractHiddenStatesSpeculator)):
+        speculator.hidden_states.zero_()
     if isinstance(speculator, DFlashSpeculator):
         if speculator._aux_staging is not None:
             speculator._aux_staging.zero_()
-        speculator._num_rejected = None
+        if speculator._num_rejected is not None:
+            speculator._num_rejected.zero_()
         speculator.context_positions.zero_()
         speculator.sample_indices.zero_()
         speculator.sample_pos.zero_()
         speculator.sample_idx_mapping.fill_(-1)
-        speculator.sample_col.copy_(
-            torch.arange(
-                speculator.num_speculative_steps,
-                dtype=torch.int32,
-                device=speculator.device,
-            ).repeat(speculator.max_num_reqs)
-        )
         speculator._context_slot_mappings.fill_(-1)
     if isinstance(speculator, DFlash2Speculator):
         speculator.candidate_sampler.scores.zero_()
         speculator.candidate_sampler.cached_candidate_ids.zero_()
-    if isinstance(speculator, DSparkSpeculator):
-        speculator._step_cols.copy_(
-            torch.arange(
-                speculator.num_speculative_steps,
-                dtype=torch.int32,
-                device=speculator.device,
-            )
-        )
-        speculator._anchor_idx.copy_(
-            torch.arange(
-                speculator.max_num_reqs,
-                dtype=torch.int64,
-                device=speculator.device,
-            )
-            * speculator.num_query_per_req
-        )
-        if speculator._d2t_scatter_index is not None:
-            d2t = speculator.model.draft_id_to_target_id
-            speculator._d2t_scatter_index.copy_(torch.arange(d2t.shape[0], device=d2t.device) + d2t)
-            speculator._draft_scatter_buf.fill_(float("-inf"))
+    if isinstance(speculator, DSparkSpeculator) and speculator._draft_scatter_buf is not None:
+        speculator._draft_scatter_buf.fill_(float("-inf"))
 
 
 @torch.inference_mode()
@@ -231,6 +218,8 @@ def _reset_v2_runner_runtime_state(runner) -> None:
     runner.input_buffers.seq_lens_cpu.zero_()
     runner.num_computed_tokens_cpu.zero_()
     _reset_block_tables(runner.block_tables)
+    if runner.sparse_kv_offload_manager is not None:
+        runner.sparse_kv_offload_manager.reset_runtime_state_after_snapshot_restore()
     runner.reset_encoder_cache()
     _reset_v2_model_state(runner.model_state)
     # A restored idle runner has no outstanding D2H copy or grammar request.
@@ -255,15 +244,13 @@ def _reset_v2_runner_runtime_state(runner) -> None:
             runner.pcp_manager.set_speculator(runner.speculator)
             runner.speculator.pcp_manager = runner.pcp_manager
 
-    groups = list(runner.attn_groups)
     if isinstance(runner.speculator, DraftModelSpeculator):
         _reset_speculator(runner.speculator, runner.get_model())
+        if runner.batch_sharder is not None:
+            runner.batch_sharder.draft_logits = runner.speculator.draft_logits
         if runner.speculator.model_state is not runner.model_state:
             _reset_v2_model_state(runner.speculator.model_state)
-        groups.extend(runner.speculator.attn_groups)
-    _reset_metadata_builders(
-        [builder for kv_groups in groups for group in kv_groups for builder in group.metadata_builders]
-    )
+    _reset_metadata_builders(list(metadata_builders(runner)))
 
     if runner.kvpp.scheduler is not None:
         runner.kvpp.scheduler._prefetch_executor.shutdown(wait=True)
@@ -278,8 +265,6 @@ def _reset_v2_runner_runtime_state(runner) -> None:
 @torch.inference_mode()
 def _reset_v2_model_state(model_state) -> None:
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-
-    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 
     if isinstance(model_state, DefaultModelState):
         # Capture reads these buffers without running per-request preparation.
@@ -300,8 +285,9 @@ def _reset_v2_model_state(model_state) -> None:
             for buffer in (prompt.embeds_ptrs, prompt.mask_ptrs, prompt.embeds_lens):
                 buffer.cpu.zero_()
                 buffer.copy_to_uva()
-    if isinstance(model_state, AscendMambaHybridModelState):
-        model_state.reset_runtime_state_after_snapshot_restore()
+    reset_state = getattr(model_state, "reset_runtime_state_after_snapshot_restore", None)
+    if reset_state is not None:
+        reset_state()
 
 
 def _reset_target_and_drafter_modules_after_restore(runner) -> None:
@@ -323,6 +309,11 @@ def reset_graph_managers(runner) -> None:
     acl_graph._graph_params = None
     acl_graph._draft_graph_params = None
     acl_graph._draft_graph_prefill_params = None
+
+    if runner.model_state.supports_mm_inputs:
+        # EncoderRunner owns a separate graph pool and shared IO buffers.
+        # reset_encoder_cache() only invalidates cached request outputs.
+        runner.model_state.encoder_runner.clear()
 
     manager = runner.cudagraph_manager
     runner.cudagraph_manager = ModelAclGraphManager(

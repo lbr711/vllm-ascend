@@ -145,6 +145,16 @@ class CustomRowParallelOp(CustomLinearOp):
         self.reduce_results = self.layer.reduce_results
         self.input_size_per_partition = self.layer.input_size_per_partition
 
+    def _init_mmrs(self, snapshot_enabled: bool) -> None:
+        self.snapshot_enabled = snapshot_enabled
+        if snapshot_enabled:
+            from vllm_ascend.ops.snapshot_mmrs import prepare_snapshot_mmrs
+
+            prepare_snapshot_mmrs()
+        else:
+            backend = self.comm_group.device_group._get_backend(torch.device("npu"))
+            self.hcom = backend.get_hccl_comm_name(self.tp_rank)
+
     def apply(self, input_):
         output, output_bias = self.apply_impl(input_)
 
@@ -198,14 +208,12 @@ class KimiOProjMMReduceScatterOp(CustomRowParallelOp):
             return "Kimi O-projection MM ReduceScatter requires local K in [256, 65535)."
         return None
 
-    def __init__(self, layer):
+    def __init__(self, layer, *, snapshot_enabled: bool = False):
         super().__init__(layer)
         if reason := self.unsupported_reason(layer):
             raise ValueError(reason)
         self.update_attrs()
-        device_group = self.comm_group.device_group
-        backend = device_group._get_backend(torch.device("npu"))
-        self.hcom = backend.get_hccl_comm_name(self.tp_rank)
+        self._init_mmrs(snapshot_enabled)
         self.world_size = self.tp_size
 
     def apply_impl(self, input_: torch.Tensor) -> tuple[torch.Tensor, None]:
@@ -226,6 +234,8 @@ class KimiOProjMMReduceScatterOp(CustomRowParallelOp):
             input_parallel = torch.nn.functional.pad(input_parallel, (0, 0, 0, sp_pad))
         # The V2 interface supports BF16 inference without quantization scales.
         # Keep TP communication on AI CPU, independently of the MoE EP engine.
+        if self.snapshot_enabled:
+            return torch.ops.vllm.ascend_snapshot_mmrs.default(input_parallel, weight.t(), self.world_size, True), None
         output, _ = torch_npu.npu_quant_mm_reduce_scatter(
             input_parallel,
             self.layer.weight.t(),

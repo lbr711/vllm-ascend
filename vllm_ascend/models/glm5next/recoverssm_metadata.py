@@ -39,6 +39,12 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
     """Add Ascend descriptors to the upstream KDA RecoverSSM lifecycle."""
 
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+    snapshot_tensor_fields = ("recoverssm_num_accepted_tokens",)
+
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        # Layer identities can survive restore while the device address tables do not.
+        self.recoverssm_context = None
+        self.mamba_aligned_state_indices = None
 
     def build(
         self,

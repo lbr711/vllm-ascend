@@ -144,6 +144,16 @@ class AscendModelState(DefaultModelState):
                 self._offload_request_states = CopySfaRequestStates()
         self._initialize_decoder_replay()
 
+    @property
+    def snapshot_tensor_fields(self) -> tuple[str, ...]:
+        return ("_decoder_replay_zero_start",) if self.decoder_replay is not None else ()
+
+    @property
+    def snapshot_metadata_builders(self):
+        if self.decoder_replay is not None:
+            for _, _, builder in self._decoder_replay_builders:
+                yield builder
+
     def _initialize_decoder_replay(self) -> None:
         self.decoder_replay: AscendDecoderReplayLayers | None = getattr(self.model, "decoder_replay_layers", None)
         if self.decoder_replay is None:

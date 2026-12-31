@@ -37,6 +37,12 @@ class MemfabricBackend:
     def register_memory(self, ptr: int, size: int) -> int:
         return 0 if self._engine.register_memory(ptr, size) == 0 else -1
 
+    def shutdown(self) -> None:
+        # MemFabric 1.3.1 releases the registered regions with the handle.
+        # Match TransferAdapterPy::Shutdown before dropping the Python wrapper.
+        self._engine.destroy()
+        self._engine.unInitialize()
+
     def batch_transfer_sync_write(
         self,
         session_id: str,
@@ -156,6 +162,20 @@ class GlobalMemfabricTE:
                     f"MemFabric transfer engine was initialized for hostname {self._hostname!r}, not {hostname!r}"
                 )
             return self._engine
+
+    def reset(self, engine: MemfabricBackend) -> None:
+        """Release the current session after the PD transfer thread has stopped."""
+        with self._engine_lock, self._register_buffer_lock:
+            if self._engine is not engine:
+                raise RuntimeError("Cannot reset a different MemFabric transfer engine")
+            engine.shutdown()
+            self._engine = None
+            self._hostname = None
+            self._unique_id = None
+            self._is_buffer_registered = False
+            self._role = None
+            self._device_id = None
+            self._transfer_protocol = None
 
     def _get_transfer_protocol(self):
         """Map the configured protocol name to its ``TransDataOpType`` value.

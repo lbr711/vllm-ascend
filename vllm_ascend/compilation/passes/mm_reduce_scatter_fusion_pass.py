@@ -42,11 +42,16 @@ def _arg(node: fx.Node, index: int, name: str, default=None):
 
 
 class _MatmulReduceScatterPattern(BasePattern):
-    def __init__(self, vllm_config: VllmConfig, tp_size: int, group_name: str, hcom_name: str):
+    def __init__(self, vllm_config: VllmConfig, tp_size: int, group_name: str, hcom_name: str | None):
         super().__init__(vllm_config)
         self.tp_size = tp_size
         self.group_name = group_name
         self.hcom_name = hcom_name
+
+    def _mmrs(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        if self.vllm_config.snapshot_config is not None:
+            return torch.ops.vllm.ascend_snapshot_mmrs.default(x, weight.t(), self.tp_size, False)
+        return DeviceOperator.npu_mm_reduce_scatter_base(x, weight.t(), self.hcom_name, self.tp_size, reduce_op="sum")
 
     def _empty(self, *shape: int) -> torch.Tensor:
         dtype = self.dtype if self.dtype in _SUPPORTED_DTYPES else torch.bfloat16
@@ -119,7 +124,8 @@ class _MatmulReduceScatterPattern(BasePattern):
         return None
 
     def pattern_key(self) -> str:
-        return f"{self.__class__.__name__}_{self.tp_size}_{self.group_name}"
+        suffix = "_snapshot" if self.vllm_config.snapshot_config is not None else ""
+        return f"{self.__class__.__name__}_{self.tp_size}_{self.group_name}{suffix}"
 
 
 class MatmulReduceScatterPattern(_MatmulReduceScatterPattern):
@@ -139,9 +145,7 @@ class MatmulReduceScatterPattern(_MatmulReduceScatterPattern):
 
     def get_replacement(self):
         def replacement(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-            return DeviceOperator.npu_mm_reduce_scatter_base(
-                x, weight.t(), self.hcom_name, self.tp_size, reduce_op="sum"
-            )
+            return self._mmrs(x, weight)
 
         return replacement
 
@@ -208,9 +212,7 @@ class CatPaddedMatmulReduceScatterPattern(_MatmulReduceScatterPattern):
     def get_replacement(self):
         def replacement(x: torch.Tensor, weight: torch.Tensor, pad_rows: int) -> torch.Tensor:
             padded = torch.ops.aten.constant_pad_nd.default(x, [0, 0, 0, pad_rows], 0.0)
-            return DeviceOperator.npu_mm_reduce_scatter_base(
-                padded, weight.t(), self.hcom_name, self.tp_size, reduce_op="sum"
-            )
+            return self._mmrs(padded, weight)
 
         return replacement
 
@@ -258,9 +260,7 @@ class ConstantPaddedMatmulReduceScatterPattern(_MatmulReduceScatterPattern):
     def get_replacement(self):
         def replacement(x: torch.Tensor, weight: torch.Tensor, pad_rows: int) -> torch.Tensor:
             padded = torch.ops.aten.constant_pad_nd.default(x, [0, 0, 0, pad_rows], 0.0)
-            return DeviceOperator.npu_mm_reduce_scatter_base(
-                padded, weight.t(), self.hcom_name, self.tp_size, reduce_op="sum"
-            )
+            return self._mmrs(padded, weight)
 
         return replacement
 
@@ -278,8 +278,14 @@ class MatmulReduceScatterFusionPass(VllmInductorPass):
 
         tp_group = get_tp_group()
         self.group_name = tp_group.unique_name
-        backend = tp_group.device_group._get_backend(torch.device("npu"))
-        self.hcom_name = backend.get_hccl_comm_name(tp_group.rank_in_group)
+        if config.snapshot_config is not None:
+            from vllm_ascend.ops.snapshot_mmrs import prepare_snapshot_mmrs
+
+            prepare_snapshot_mmrs()
+            self.hcom_name = None
+        else:
+            backend = tp_group.device_group._get_backend(torch.device("npu"))
+            self.hcom_name = backend.get_hccl_comm_name(tp_group.rank_in_group)
         MatmulReduceScatterPattern(config, self.tp_size, self.group_name, self.hcom_name).register(
             self.pattern_match_passes
         )

@@ -784,6 +784,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
     """
 
     _request_capacity_factor: ClassVar[int] = 1
+    snapshot_tensor_fields = ("hadamard", "_zero_i32")
 
     def _use_specialized_metadata(self) -> bool:
         # Deferred device tasks and vision models keep their existing metadata path.
@@ -963,7 +964,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             self.cu_seqlens_ori_kv,
             self.cu_seqlens_cmp_kv,
             self.seqused_q,
-            self._zero_i32,
             self.slot_mapping,
         ):
             tensor.zero_()
@@ -975,15 +975,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                     tensor.zero_()
         if self.dspark_swa_indices_buffer is not None:
             self.dspark_swa_indices_buffer.zero_()
-
-    def restore_constants_after_snapshot_restore(self) -> None:
-        """Restore builder-owned constants allocated after model inventory capture."""
-        if self.hadamard is not None:
-            from scipy.linalg import hadamard  # type: ignore[import-untyped]
-
-            dim = self.hadamard.shape[0]
-            restored = torch.tensor(hadamard(dim, dtype=float), dtype=torch.float, device=self.device)
-            self.hadamard.copy_(restored.to(torch.bfloat16))
 
     def _init_hadamard(self, layer_names: list[str]) -> None:
         hf_config = self.model_config.hf_config

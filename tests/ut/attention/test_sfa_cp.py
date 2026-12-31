@@ -30,6 +30,10 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     PreprocessType,
 )
+from vllm_ascend.container_snapshot.model_runner_lifecycle.runtime_inventory import (
+    capture_runtime_tensors,
+    restore_runtime_tensors,
+)
 from vllm_ascend.quantization.methods import (
     AscendLinearScheme,
     AscendW8A8DynamicLinearMethod,
@@ -1605,9 +1609,25 @@ def test_sfa_dcp_builder_sizes_replicated_view_from_padded_block_table() -> None
 
 def test_sfa_dcp_builder_rebuilds_replicated_view_indices_after_restore() -> None:
     builder = _make_builder()
+    builder.dcp_collective_rank_order = torch.arange(2, dtype=torch.int32)
+    runner = SimpleNamespace(
+        model_state=None,
+        speculator=None,
+        sampler=None,
+        rejection_sampler=None,
+        block_tables=SimpleNamespace(dcp_sharded=torch.tensor([True])),
+        sparse_kv_offload_manager=None,
+        attn_groups=[[SimpleNamespace(kernel_block_offsets=None, metadata_builders=[builder])]],
+    )
+    capture_runtime_tensors(runner)
+    indices = builder.arange_buffer
     builder.arange_buffer.zero_()
-    builder.dcp_collective_rank_order = torch.zeros(2, dtype=torch.int32)
+    builder.dcp_collective_rank_order.zero_()
     address = builder.dcp_collective_rank_order.data_ptr()
+    restore_runtime_tensors(runner)
+    assert builder.arange_buffer is indices
+    torch.testing.assert_close(indices, torch.arange(8, dtype=torch.int32))
+    assert not builder.dcp_collective_rank_order.any()
 
     with (
         patch.object(AscendSFAMetadataBuilder, "reset_runtime_state_after_snapshot_restore") as reset_base,
@@ -1619,7 +1639,7 @@ def test_sfa_dcp_builder_rebuilds_replicated_view_indices_after_restore() -> Non
         builder.reset_runtime_state_after_snapshot_restore()
 
     reset_base.assert_called_once_with()
-    torch.testing.assert_close(builder.arange_buffer, torch.arange(8, dtype=torch.int32))
+    assert builder.arange_buffer is indices
     torch.testing.assert_close(builder.dcp_collective_rank_order, torch.tensor([1, 0], dtype=torch.int32))
     assert builder.dcp_collective_rank_order.data_ptr() == address
 

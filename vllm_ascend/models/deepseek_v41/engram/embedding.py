@@ -45,6 +45,7 @@ from .npu import (
     gather_dequantize_engram_int8,
     gather_dequantize_host_uva,
     quantize_engram_rows,
+    restore_host_uva_tables,
 )
 from .parallel import (
     engram_head_shard_rank,
@@ -227,6 +228,20 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
 
     def process_weights_after_loading(self) -> None:
         """Ascend storage setup is complete at load time and has no GPU peer table to finalize."""
+
+    def snapshot_pointer_tensors(self) -> tuple[torch.Tensor, ...]:
+        # These backends only carry meta parameters. Their external leases or
+        # imported physical mappings cannot be recovered from the checkpoint.
+        if self._remote_reader is not None:
+            raise ValueError("Container snapshots do not support shared Engram HIXL readers")
+        if self._shared_pool_client is not None:
+            raise ValueError("Container snapshots do not support shared Engram MemFabric mappings")
+        if self.local_vmm:
+            raise ValueError("Container snapshots do not support local shared Engram VMM mappings")
+        return tuple(table.ptrs for table in (self._codes_uva, self._scales_uva) if table is not None)
+
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        self._shared_group = restore_host_uva_tables(self._shared_group, self._codes_uva, self._scales_uva)
 
     def _get_shard_info(self) -> tuple[int, int]:
         if self.dp_size == 1:

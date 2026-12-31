@@ -401,7 +401,13 @@ class FusedMC2CommImpl(MoECommMethod):
 
     def reset_runtime_state_after_snapshot_restore(self) -> None:
         super().reset_runtime_state_after_snapshot_restore()
-        self.mega_moe_symm_buffer = None
+        shared = getattr(self, "_shared_mega_moe_buffer", None)
+        if shared is None:
+            self.mega_moe_symm_buffer = None
+        elif self.mega_moe_symm_buffer is shared.owner:
+            # Restore the target and all draft views together, once per group.
+            with torch.inference_mode():
+                self.refresh_hccl_runtime_state()
 
     def _init_mega_moe_symm_buffer(
         self,

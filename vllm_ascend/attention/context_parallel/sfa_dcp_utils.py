@@ -22,6 +22,13 @@ def _index_select_kv_blocks(cache: torch.Tensor, indices: torch.Tensor) -> torch
     return torch.index_select(as_byte_view(cache), 0, indices).view(cache.dtype)
 
 
+def build_sfa_dcp_collective_rank_order(ranks: list[int], device: torch.device) -> torch.Tensor:
+    # DCP ranks are in logical PCP-first order, but AllGather writes segments
+    # in sorted ProcessGroup order. Map logical positions to those segments.
+    collective_ranks = sorted(ranks)
+    return torch.tensor([collective_ranks.index(rank) for rank in ranks], dtype=torch.int32, device=device)
+
+
 def build_sfa_dcp_compact_kv_metadata(
     dcp_block_table: torch.Tensor,
     column_indices: torch.Tensor,

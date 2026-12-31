@@ -1049,6 +1049,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 attention_layer_name=f"{prefix}.self_attn.attn",
                 min_tokens=_MMRS_MIN_TOKENS,
                 max_tokens=_MMRS_MAX_TOKENS,
+                snapshot_enabled=get_current_vllm_config().snapshot_config is not None,
             )
 
         if self.is_layer_sparse:

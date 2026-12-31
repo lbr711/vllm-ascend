@@ -72,6 +72,7 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
         # SFA path is layer-wise on both sides.
         self.use_layerwise = vllm_config.kv_transfer_config.kv_connector_extra_config.get("use_layerwise", True)
         self.engine_id = vllm_config.kv_transfer_config.engine_id
+        self._snapshot_kv_caches: dict[str, torch.Tensor] | None = None
         # Decode offload is asymmetric: P exposes regular paged KV while D owns
         # the SparseKVOffloadManager CPU pool.
         from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
@@ -171,6 +172,32 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
+        if self._vllm_config.snapshot_config is not None:
+            self._snapshot_kv_caches = kv_caches
+
+    def prepare_for_snapshot_restore(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.prepare_for_snapshot_restore()
+
+    def rebuild_kv_transfer_endpoint(self, local_ip: str, new_engine_id: str | None = None) -> None:
+        if new_engine_id is not None:
+            self.engine_id = new_engine_id
+            self._kv_transfer_config.engine_id = new_engine_id
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.engine_id = self.engine_id
+            if self.is_consumer:
+                self.connector_scheduler.side_channel_host = local_ip
+            return
+
+        if self._snapshot_kv_caches is None:
+            raise RuntimeError("SFAPD snapshot restore requires registered KV caches")
+        self.prepare_for_snapshot_restore()
+        self.connector_worker.side_channel_host = local_ip
+        if self.is_producer:
+            self.connector_worker.engine_id = self.engine_id
+            self.connector_worker.init_transfer_engine()
+        # Recompute P's storage registrations and D's manager-owned destinations.
+        self.connector_worker.register_kv_caches(self._snapshot_kv_caches)
 
     def bind_dspark_context_receiver(
         self,

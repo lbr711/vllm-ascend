@@ -45,7 +45,9 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     MIN_K = 256
     MAX_K = 65535
 
-    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int, max_tokens: int):
+    def __init__(
+        self, layer, attention_layer_name: str, *, min_tokens: int, max_tokens: int, snapshot_enabled: bool = False
+    ):
         super().__init__(layer)
         self.update_attrs()
         self.attention_layer_name = attention_layer_name
@@ -54,8 +56,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         # A custom op already owning the layer's communication (e.g.
         # fine-grained OTP) keeps ownership; this op only delegates to it.
         self._previous_op = layer.custom_op
-        backend = self.comm_group.device_group._get_backend(torch.device("npu"))
-        self.hcom = backend.get_hccl_comm_name(self.tp_rank)
+        self._init_mmrs(snapshot_enabled)
         self._static_reason = self._find_static_reason()
         if self._static_reason is None:
             logger.info_once("Layer MMRS enabled for %s", self.prefix)
@@ -176,6 +177,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             input_ = F.pad(input_, (0, 0, 0, padding))
         # comm_mode is left to the device adaptor's per-platform default
         # (AIV on A2/A3, AI CPU or CCU on A5).
+        if self.snapshot_enabled:
+            return torch.ops.vllm.ascend_snapshot_mmrs.default(
+                input_.contiguous(), self.layer.weight.t(), self.tp_size, False
+            )
         return DeviceOperator.npu_mm_reduce_scatter_base(
             input_.contiguous(),
             self.layer.weight.t(),

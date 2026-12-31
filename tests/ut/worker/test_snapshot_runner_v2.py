@@ -57,15 +57,12 @@ def test_v2_block_tables_reset_rebuilds_pointer_metadata():
     table = _staged()
     tables = SimpleNamespace(
         block_tables=[table],
-        _dcp_sharded=[True],
-        dcp_sharded=torch.zeros(1, dtype=torch.bool),
         num_blocks=_uva(),
         input_block_tables=[torch.ones(4)],
         slot_mappings=torch.ones(4),
         init_block_table_layout_tensors=MagicMock(),
     )
     _reset_block_tables(tables)
-    assert tables.dcp_sharded.all()
     assert not table._staged_write_indices
     assert not table._staged_write_contents
     assert not table._staged_write_chunks
@@ -103,8 +100,9 @@ def test_v2_request_state_reset_and_idle_contract():
 
 @pytest.mark.parametrize("with_speculator", [False, True])
 @pytest.mark.parametrize("with_fast_prefill", [False, True])
+@pytest.mark.parametrize("multimodal", [False, True])
 def test_v2_graph_managers_recreated_without_loading_or_compiling_model(
-    monkeypatch, with_speculator, with_fast_prefill
+    monkeypatch, with_speculator, with_fast_prefill, multimodal
 ):
     from vllm_ascend.compilation import acl_graph
 
@@ -112,6 +110,7 @@ def test_v2_graph_managers_recreated_without_loading_or_compiling_model(
         monkeypatch.setattr(acl_graph, name, object())
     runner = SimpleNamespace(
         vllm_config=SimpleNamespace(get_decode_cudagraph_query_lens=lambda length: {4: length}),
+        model_state=SimpleNamespace(supports_mm_inputs=multimodal, encoder_runner=MagicMock()),
         device=torch.device("cpu"),
         decode_query_len=4,
         cudagraph_manager=SimpleNamespace(
@@ -142,6 +141,7 @@ def test_v2_graph_managers_recreated_without_loading_or_compiling_model(
         previous_manager = runner.cudagraph_manager
         reset_graph_managers(runner)
     assert runner.cudagraph_manager is not previous_manager
+    assert runner.model_state.encoder_runner.clear.call_count == (2 if multimodal else 0)
     assert manager.call_args.args[3] == {4: 4}
     assert manager.call_args.kwargs["ubatch_runner"] is None
     if runner.fast_prefill is not None:
@@ -210,6 +210,8 @@ def test_v2_mtp_resets_step_indices_and_draft_inputs(adaptive_verification):
 
 
 def test_v2_restore_uses_current_pcp_factory_contract():
+    from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
     from vllm_ascend.container_snapshot.model_runner_lifecycle import restore
 
     runner = MagicMock()
@@ -220,7 +222,11 @@ def test_v2_restore_uses_current_pcp_factory_contract():
     runner.draft_tokens_handler = SimpleNamespace(
         _draft_tokens_by_req={"stale": 3}, _deferred_req_ids=["stale"], _copy_pending=True
     )
-    runner.speculator = None
+    runner.speculator = MagicMock(spec=DraftModelSpeculator)
+    runner.speculator.model_state = runner.model_state
+    runner.speculator.attn_groups = []
+    runner.batch_sharder.draft_logits = object()
+    new_logits = object()
     runner.kvpp.scheduler = None
     with torch.inference_mode():
         runner.input_buffers.seq_lens_cpu = torch.ones(4)
@@ -232,11 +238,16 @@ def test_v2_restore_uses_current_pcp_factory_contract():
         patch.object(restore, "_reset_request_state"),
         patch.object(restore, "_reset_input_buffers", side_effect=lambda buffers: buffers.positions.zero_()),
         patch.object(restore, "_reset_block_tables"),
+        patch.object(
+            restore, "_reset_speculator", side_effect=lambda draft, _: setattr(draft, "draft_logits", new_logits)
+        ),
         patch("vllm.v1.worker.gpu.pcp_manager.maybe_build_pcp_manager", autospec=True) as factory,
     ):
         restore._reset_v2_runner_runtime_state(runner)
 
     assert not kernel._compiled_cache
+    runner.sparse_kv_offload_manager.reset_runtime_state_after_snapshot_restore.assert_called_once_with()
+    assert runner.batch_sharder.draft_logits is new_logits
     kernel.compile_many.assert_called_once_with(("used",))
     unused.compile_many.assert_not_called()
     assert not runner.draft_tokens_handler._draft_tokens_by_req

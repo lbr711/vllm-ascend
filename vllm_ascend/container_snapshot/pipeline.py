@@ -43,7 +43,6 @@ def destroy_pipeline_runtime(worker) -> None:
 
 @torch.inference_mode()
 def restore_pipeline_runtime(runner) -> None:
-    _refresh_pipeline_moe_groups(runner)
     runner.execute_model_state = None
     # Dummy runs read these buffers before any receive fills them. Preserve
     # storage and all auxiliary payload keys for graph capture and real receives.
@@ -75,25 +74,3 @@ def restore_pipeline_runtime(runner) -> None:
     # Current V2 implements the draft broadcast in PPHandler itself; there
     # are no plugin-installed closures retaining the previous InputBatch.
     handler.sampled_tokens_broadcast = False
-
-
-def _refresh_pipeline_moe_groups(runner) -> None:
-    from vllm.distributed.parallel_state import get_dp_group, get_ep_group, get_tp_group
-
-    from vllm_ascend.container_snapshot.model_runner_lifecycle.module_lifecycle import get_drafter_model
-    from vllm_ascend.distributed.parallel_state import get_mc2_group
-    from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
-
-    # The global comm-method registry retains only the last config of each
-    # execution shape. Earlier layers' shared experts still own their configs.
-    for model in (runner.get_model(), get_drafter_model(runner)):
-        if model is None:
-            continue
-        for module in model.modules():
-            if isinstance(module, AscendMoERunner):
-                config = module.moe_config
-                config.tp_group = get_tp_group()
-                config.dp_group = get_dp_group()
-                if config.ep_size > 1:
-                    config.ep_group = get_ep_group()
-                    config.mc2_group = get_mc2_group()

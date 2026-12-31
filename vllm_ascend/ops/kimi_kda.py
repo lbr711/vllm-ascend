@@ -407,6 +407,19 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
         self.conv1d.quant_method.process_weights_after_loading = process_weights_and_pack
 
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        if self.pcp_group is not None:
+            self.pcp_group = get_pcp_group()
+        if self.qkv_layout is None:
+            return
+        # The layouts can share a group or shard only one of the two projections.
+        if self.qkv_layout.group is not None:
+            self.qkv_layout.group = get_qkv_iproj_tp_group()
+            self.in_proj_qkvgfab.tp_group = self.b_proj.tp_group = self.qkv_layout.group
+        if self.gate_layout.group is not None:
+            self.gate_layout.group = get_gproj_tp_group()
+            self.g_proj.tp_group = self.gate_layout.group
+
     def _init_pcp_projections(self, vllm_config, prefix: str) -> None:
         """Bind every KDA head parameter and cache to the same TP x PCP shard."""
         self.tp_size = get_head_parallel_size(vllm_config.parallel_config)

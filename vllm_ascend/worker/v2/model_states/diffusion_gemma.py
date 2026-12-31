@@ -10,6 +10,8 @@ from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
 
 class AscendDiffusionGemmaModelState(DiffusionGemmaModelState):
+    snapshot_tensor_fields = ("_token_positions",)
+
     def __init__(self, vllm_config, *args, **kwargs):
         super().__init__(vllm_config, *args, **kwargs)
         self._token_positions = torch.arange(self.max_num_tokens, device=self.device, dtype=torch.int32)

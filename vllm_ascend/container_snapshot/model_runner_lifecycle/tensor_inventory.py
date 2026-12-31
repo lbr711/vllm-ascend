@@ -2,8 +2,8 @@
 """Inventory model-owned tensors before request/KV-cache allocation.
 
 Only Python attribute storage and builtin containers are inspected. Properties,
-native handles and arbitrary Python objects are not traversed. Runtime reset
-hooks remain responsible for request state and tensors allocated after loading.
+native handles and arbitrary Python objects are not traversed. Runtime constants
+use the same alias and validation rules but have a separate lifetime.
 """
 
 import torch
@@ -20,6 +20,11 @@ def capture_tensor_inventory(model: nn.Module) -> None:
     registered = {id(t) for t in model.parameters()}
     for module in model.modules():
         registered.update(id(t) for k, t in module._buffers.items() if k not in module._non_persistent_buffers_set)
+        # Device pointer tables belong to this process, not the shared checkpoint.
+        # Exclude aliases too, even if another module references the same table.
+        pointer_tensors = getattr(module, "snapshot_pointer_tensors", None)
+        if pointer_tensors is not None:
+            registered.update(id(t) for t in pointer_tensors())
     paths = []
 
     def visit(value, path, ancestors):
@@ -72,8 +77,12 @@ def inventory_tensors(model: nn.Module) -> dict:
 
 def inventory_state(model: nn.Module) -> dict:
     """Produce a weights-only-loadable payload with explicit alias information."""
+    return pack_tensor_inventory(inventory_tensors(model))
+
+
+def pack_tensor_inventory(live: dict) -> dict:
     tensors, aliases, seen = {}, {}, {}
-    for path, tensor in inventory_tensors(model).items():
+    for path, tensor in live.items():
         if id(tensor) in seen:
             aliases[path] = seen[id(tensor)]
         else:
@@ -84,13 +93,16 @@ def inventory_state(model: nn.Module) -> dict:
 
 def validate_inventory(model: nn.Module, state: dict) -> dict:
     """Reject incompatible checkpoints before changing any tensor contents."""
+    return validate_tensor_inventory(inventory_tensors(model), state)
+
+
+def validate_tensor_inventory(live: dict, state: dict) -> dict:
     if state["version"] != 1:
         raise ValueError("Unsupported snapshot tensor inventory version")
-    live = inventory_tensors(model)
     saved = state["tensors"]
     aliases = state["aliases"]
-    if set(live) != set(saved) | set(aliases):
-        raise ValueError("Snapshot tensor inventory differs; use a new checkpoint directory")
+    if mismatch := live.keys() ^ (saved.keys() | aliases.keys()):
+        raise ValueError(f"Snapshot tensor inventory differs at {next(iter(mismatch))}")
     for path, source in aliases.items():
         if source not in saved or live[path] is not live[source]:
             raise ValueError(f"Snapshot tensor alias mismatch: {path}")

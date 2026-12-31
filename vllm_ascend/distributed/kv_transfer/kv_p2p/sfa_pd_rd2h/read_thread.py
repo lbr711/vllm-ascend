@@ -115,6 +115,7 @@ class MembPullReadThread(threading.Thread):
         side_channel_port: int,
         engine: Any,
         state: ConsumerReadState,
+        host: str | None = None,
     ):
         super().__init__(daemon=True, name=f"MembPullReadThread-TP{tp_rank}")
         self.tp_rank = tp_rank
@@ -133,7 +134,7 @@ class MembPullReadThread(threading.Thread):
         self._done_contributors: dict[str, set[int]] = {}
         self._expected_ratio: dict[str, int] = {}
         self._lock = threading.Lock()
-        self._host = get_ip()
+        self._host = get_ip() if host is None else host
         self._stop_event = threading.Event()
         self.startup_error: BaseException | None = None
 

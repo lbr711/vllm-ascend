@@ -258,6 +258,9 @@ class AscendCompiler(CompilerInterface):
             "enable_static_kernel": ascend_compilation_config.enable_static_kernel,
             "enable_super_kernel": ascend_compilation_config.enable_super_kernel,
         }
+        if vllm_config.snapshot_config is not None:
+            # Cached MMRS graphs from ordinary workers contain a fixed HCCL name.
+            factors["snapshot_mmrs"] = True
         logger.info("AscendCompiler hash factors: %s", factors)
         return factors
 

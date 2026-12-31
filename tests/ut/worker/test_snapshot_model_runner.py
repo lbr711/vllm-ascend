@@ -110,6 +110,9 @@ def test_restore_model_runner_runtime_state_runs_all_phases():
 
     with (
         patch(
+            "vllm_ascend.container_snapshot.model_runner_lifecycle.restore.restore_runtime_tensors"
+        ) as restore_tensors,
+        patch(
             "vllm_ascend.container_snapshot.model_runner_lifecycle.restore.reload_cos_and_sin_after_restore"
         ) as reload_rope,
         patch(
@@ -124,6 +127,7 @@ def test_restore_model_runner_runtime_state_runs_all_phases():
     ):
         _restore_model_runner_runtime_state(runner)
 
+    restore_tensors.assert_called_once_with(runner)
     reload_rope.assert_called_once_with(model)
     reset_padding.assert_called_once_with()
     reset_runner.assert_called_once_with(runner)

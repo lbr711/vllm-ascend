@@ -114,6 +114,23 @@ class EngramModelState(AscendModelState):
                     "engram_valid_token_count": torch.zeros(1, dtype=torch.int32, device=device),
                 }
 
+    @property
+    def snapshot_metadata_builders(self):
+        replay = self.decoder_replay_state
+        if replay is not None:
+            for _, _, builder in replay.builders:
+                yield builder
+            if replay.first_swa_builder is not None:
+                yield replay.first_swa_builder[2]
+
+    def reset_runtime_state_after_snapshot_restore(self) -> None:
+        # prepare_attn lazily derives the device group IDs from the cache specs.
+        self._replay_groups = None
+        self._engram_inputs = None
+        self._cg_mode = None
+        if self.decoder_replay_state is not None:
+            self.decoder_replay_state.metadata_ready = None
+
     def add_request(self, req_index: int, new_req_data) -> None:
         super().add_request(req_index, new_req_data)
         self._replay_start_np[req_index] = int(getattr(new_req_data, "replay_start", 0))
