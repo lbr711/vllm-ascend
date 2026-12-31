@@ -1064,11 +1064,10 @@ class NPUWorker(GPUWorker):
             get_ec_transfer().start_worker_services()
 
         if self.vllm_config.snapshot_config is not None:
-            from vllm_ascend.container_snapshot.model_runner_lifecycle.module_lifecycle import get_drafter_model
-            from vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory import capture_tensor_inventory
+            from vllm_ascend.container_snapshot.model_runner.model_inventory import capture_tensor_inventory
 
             capture_tensor_inventory(self.model_runner.get_model())
-            draft_model = get_drafter_model(self.model_runner)
+            draft_model = self.model_runner.get_draft_model()
             if draft_model is not None:
                 capture_tensor_inventory(draft_model)
 

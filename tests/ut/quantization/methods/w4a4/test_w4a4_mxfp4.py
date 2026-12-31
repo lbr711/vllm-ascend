@@ -6,7 +6,7 @@ from vllm.model_executor.layers.linear import RowParallelLinear
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
-from vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory import (
+from vllm_ascend.container_snapshot.model_runner.model_inventory import (
     capture_tensor_inventory,
     inventory_tensors,
 )

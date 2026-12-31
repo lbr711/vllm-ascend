@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.container_snapshot.model_runner_lifecycle.runtime_inventory import (
+from vllm_ascend.container_snapshot.model_runner.runtime_inventory import (
     capture_runtime_tensors,
     restore_runtime_tensors,
 )

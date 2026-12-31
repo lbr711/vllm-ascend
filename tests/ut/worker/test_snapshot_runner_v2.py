@@ -7,14 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_ascend.container_snapshot.model_runner_lifecycle.module_lifecycle import get_drafter_model
-from vllm_ascend.container_snapshot.model_runner_lifecycle.restore import (
-    _reset_block_tables,
-    _reset_input_buffers,
-    _reset_request_state,
-    _reset_speculator,
-    reset_graph_managers,
-)
+from vllm_ascend.container_snapshot.model_runner import restore, runner_lifecycle, speculator_lifecycle
 
 
 def _staged():
@@ -35,19 +28,11 @@ def _uva():
     return SimpleNamespace(cpu=torch.ones(4), copy_to_uva=MagicMock())
 
 
-def test_v2_draft_checkpoint_uses_runner_interface():
-    model = torch.nn.Linear(2, 2)
-    runner = SimpleNamespace(
-        get_draft_model=lambda: model,
-    )
-    assert get_drafter_model(runner) is model
-
-
 def test_v2_input_buffers_reset_preserves_storage():
     names = ("input_ids", "positions", "is_padding", "query_start_loc", "seq_lens", "dcp_local_seq_lens")
     buffers = SimpleNamespace(**{name: torch.ones(4) for name in names})
     pointers = {name: getattr(buffers, name).data_ptr() for name in names}
-    _reset_input_buffers(buffers)
+    runner_lifecycle.reset_input_buffers(buffers)
     for name in names:
         assert torch.count_nonzero(getattr(buffers, name)) == 0
         assert getattr(buffers, name).data_ptr() == pointers[name]
@@ -62,7 +47,7 @@ def test_v2_block_tables_reset_rebuilds_pointer_metadata():
         slot_mappings=torch.ones(4),
         init_block_table_layout_tensors=MagicMock(),
     )
-    _reset_block_tables(tables)
+    runner_lifecycle._reset_block_tables(tables)
     assert not table._staged_write_indices
     assert not table._staged_write_contents
     assert not table._staged_write_chunks
@@ -89,10 +74,10 @@ def test_v2_request_state_reset_and_idle_contract():
         next_prefill_tokens=torch.ones(4),
     )
     with pytest.raises(RuntimeError, match="empty Model Runner V2 request state"):
-        _reset_request_state(state)
+        runner_lifecycle._reset_request_state(state)
     state.num_reqs = 0
-    _reset_request_state(state)
-    _reset_request_state(state)
+    runner_lifecycle._reset_request_state(state)
+    runner_lifecycle._reset_request_state(state)
     assert not np.any(state.num_computed_tokens_np)
     assert torch.count_nonzero(state.next_prefill_tokens) == 0
     assert not state.num_computed_tokens._staged_write_contents
@@ -137,9 +122,9 @@ def test_v2_graph_managers_recreated_without_loading_or_compiling_model(
     if runner.speculator is not None:
         runner.speculator.init_cudagraph_manager.side_effect = construct_draft
     with patch("vllm_ascend.worker.v2.aclgraph_utils.ModelAclGraphManager", side_effect=construct_target) as manager:
-        reset_graph_managers(runner)
+        runner_lifecycle.reset_graph_managers(runner)
         previous_manager = runner.cudagraph_manager
-        reset_graph_managers(runner)
+        runner_lifecycle.reset_graph_managers(runner)
     assert runner.cudagraph_manager is not previous_manager
     assert runner.model_state.encoder_runner.clear.call_count == (2 if multimodal else 0)
     assert manager.call_args.args[3] == {4: 4}
@@ -195,7 +180,7 @@ def test_v2_mtp_resets_step_indices_and_draft_inputs(adaptive_verification):
         "vllm.v1.worker.gpu.spec_decode.acceptance_estimator.OnlineAcceptanceEstimator",
         autospec=True,
     ) as estimator:
-        _reset_speculator(speculator, MagicMock())
+        speculator_lifecycle._reset_speculator(speculator, MagicMock())
     if adaptive_verification:
         estimator.assert_called_once_with(4, 3, speculator.device)
         assert speculator.acceptance_estimator is estimator.return_value
@@ -212,10 +197,10 @@ def test_v2_mtp_resets_step_indices_and_draft_inputs(adaptive_verification):
 def test_v2_restore_uses_current_pcp_factory_contract():
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
-    from vllm_ascend.container_snapshot.model_runner_lifecycle import restore
-
     runner = MagicMock()
     runner.attn_groups = []
+    runner.kv_block_zeroer = None
+    runner.vllm_config.parallel_config.pipeline_parallel_size = 1
     kernel = MagicMock(_compiled_cache={"used": object()})
     unused = MagicMock(_compiled_cache={})
     runner.jit_warmup_registry._registrations = {kernel: [], unused: []}
@@ -235,15 +220,21 @@ def test_v2_restore_uses_current_pcp_factory_contract():
     positions = runner.input_buffers.positions
     pointer = positions.data_ptr()
     with (
-        patch.object(restore, "_reset_request_state"),
-        patch.object(restore, "_reset_input_buffers", side_effect=lambda buffers: buffers.positions.zero_()),
-        patch.object(restore, "_reset_block_tables"),
+        patch.object(restore, "restore_runtime_tensors"),
+        patch.object(restore, "rebind_rotary_caches"),
+        patch.object(restore, "reset_moe_padding_cache"),
+        patch.object(restore, "reset_modules_runtime_state"),
+        patch.object(runner_lifecycle, "_reset_request_state"),
+        patch.object(runner_lifecycle, "reset_input_buffers", side_effect=lambda buffers: buffers.positions.zero_()),
+        patch.object(runner_lifecycle, "_reset_block_tables"),
         patch.object(
-            restore, "_reset_speculator", side_effect=lambda draft, _: setattr(draft, "draft_logits", new_logits)
+            speculator_lifecycle,
+            "_reset_speculator",
+            side_effect=lambda draft, _: setattr(draft, "draft_logits", new_logits),
         ),
         patch("vllm.v1.worker.gpu.pcp_manager.maybe_build_pcp_manager", autospec=True) as factory,
     ):
-        restore._reset_v2_runner_runtime_state(runner)
+        restore._restore_model_runner_runtime_state(runner)
 
     assert not kernel._compiled_cache
     runner.sparse_kv_offload_manager.rebuild_host_pool.assert_called_once_with()

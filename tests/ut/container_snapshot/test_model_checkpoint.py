@@ -7,12 +7,12 @@ import pytest
 import torch
 import torch_npu
 
-from vllm_ascend.container_snapshot.model_runner_lifecycle.h2d_copy import (
+from vllm_ascend.container_snapshot.model_runner.checkpoint import restore_state_dict
+from vllm_ascend.container_snapshot.model_runner.utils.h2d_copy import (
     _Int8NZCopyStrategy,
     _TransposedMXFP4NZCopyStrategy,
     _W4A8V1NZPackedCopyStrategy,
 )
-from vllm_ascend.container_snapshot.model_runner_lifecycle.module_lifecycle import restore_state_dict
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 
@@ -46,7 +46,7 @@ def test_restore_state_dict_rejects_missing_checkpoint(tmp_path) -> None:
 
 
 @patch(
-    "vllm_ascend.container_snapshot.model_runner_lifecycle.h2d_copy.torch_npu.npu_format_cast",
+    "vllm_ascend.container_snapshot.model_runner.utils.h2d_copy.torch_npu.npu_format_cast",
     side_effect=lambda tensor, _: tensor,
 )
 def test_w4a8_v1_nz_packed_strategy_copies_bytes(mock_format_cast) -> None:
@@ -70,7 +70,7 @@ def test_w4a8_v1_nz_packed_strategy_rejects_mismatched_state() -> None:
 
 
 @patch(
-    "vllm_ascend.container_snapshot.model_runner_lifecycle.h2d_copy.torch_npu.npu_format_cast",
+    "vllm_ascend.container_snapshot.model_runner.utils.h2d_copy.torch_npu.npu_format_cast",
     side_effect=lambda t, _: t,
 )
 def test_int8_nz_strategy_stages_noncontiguous_weights(mock_cast) -> None:

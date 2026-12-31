@@ -1,8 +1,8 @@
 import torch
 
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolMetadataBuilder, Glm5NextKPoolIndexerBackend
-from vllm_ascend.container_snapshot.model_runner_lifecycle.module_lifecycle import dump_state_dict, restore_state_dict
-from vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory import capture_tensor_inventory
+from vllm_ascend.container_snapshot.model_runner.checkpoint import dump_state_dict, restore_state_dict
+from vllm_ascend.container_snapshot.model_runner.model_inventory import capture_tensor_inventory
 
 
 def test_kpool_builder_discards_per_step_metadata_before_recapture():

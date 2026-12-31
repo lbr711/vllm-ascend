@@ -7,34 +7,15 @@ rank tables must be reset or rebuilt by their owners, never copied from CRIU.
 
 import torch
 
-from vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory import (
+from vllm_ascend.container_snapshot.model_runner.builder_lifecycle import (
+    attention_groups,
+    attention_owners,
+    metadata_builders,
+)
+from vllm_ascend.container_snapshot.model_runner.utils.tensor_inventory import (
     pack_tensor_inventory,
     validate_tensor_inventory,
 )
-
-
-def _attention_owners(runner):
-    yield "target", runner
-    if runner.speculator is not None:
-        from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
-
-        if isinstance(runner.speculator, DraftModelSpeculator):
-            yield "draft", runner.speculator
-
-
-def _attention_groups(owner):
-    for groups in owner.attn_groups:
-        yield from groups
-
-
-def metadata_builders(runner):
-    """Both inventory and runtime reset must visit the same builders."""
-    for _, owner in _attention_owners(runner):
-        for group in _attention_groups(owner):
-            for builder in group.metadata_builders:
-                yield builder
-                yield from getattr(builder, "snapshot_metadata_builders", ())
-        yield from getattr(owner.model_state, "snapshot_metadata_builders", ())
 
 
 def _draft_fields(speculator):
@@ -69,12 +50,12 @@ def _runtime_tensors(runner) -> dict[str, torch.Tensor]:
             tensors[f"{prefix}.{name}"] = tensor
 
     collect("block_tables", runner.block_tables, ("dcp_sharded",))
-    for label, owner in _attention_owners(runner):
+    for label, owner in attention_owners(runner):
         if owner is not runner:
             collect(label, owner, _draft_fields(owner))
         state = owner.model_state
         collect(f"{label}.model_state", state, getattr(state, "snapshot_tensor_fields", ()))
-        for i, group in enumerate(_attention_groups(owner)):
+        for i, group in enumerate(attention_groups(owner)):
             collect(f"{label}.group.{i}", group, ("kernel_block_offsets",))
     for i, builder in enumerate(metadata_builders(runner)):
         collect(f"builder.{i}", builder, getattr(builder, "snapshot_tensor_fields", ()))

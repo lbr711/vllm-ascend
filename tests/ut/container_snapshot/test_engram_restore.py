@@ -3,7 +3,6 @@
 
 import ctypes
 import sys
-from collections.abc import Iterable, Iterator
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,10 +11,11 @@ import torch
 
 from tests.ut.container_snapshot.test_baseline_restore import load_nodes
 from tests.ut.container_snapshot.test_tensor_inventory import checkpoint_namespace
-from vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory import (
+from vllm_ascend.container_snapshot.model_runner.model_inventory import (
     capture_tensor_inventory,
     inventory_tensors,
 )
+from vllm_ascend.container_snapshot.model_runner.module_lifecycle import reset_modules_runtime_state
 
 
 @pytest.fixture(scope="module")
@@ -24,18 +24,11 @@ def hooks():
         "Base": torch.nn.Module,
         "nn": torch.nn,
         "torch": torch,
-        "Iterable": Iterable,
-        "Iterator": Iterator,
         "ctypes": ctypes,
         "CHUNK_ROWS": 2,
         "SharedUvaBuffer": type("SharedUvaBuffer", (), {}),
         "_HOST_OFFLOAD_PARAMS": (("weight", "_codes_uva"), ("weight_scale_inv", "_scales_uva")),
     }
-    load_nodes(
-        "container_snapshot/model_runner_lifecycle/module_lifecycle.py",
-        ["_iter_modules_and_impls", "reset_modules_runtime_state"],
-        ns,
-    )
     load_nodes("models/deepseek_v41/engram/npu.py", ["rebind_uva_group", "refresh_host_uva_pointers"], ns)
     for path, cls in (
         ("deepseek_v41/engram/embedding", "AscendParallelEngramEmbedding"),
@@ -101,7 +94,7 @@ def test_host_table_address_rebuilt_in_place(hooks, monkeypatch, ple, shared):
     capture_tensor_inventory(layer)
     assert list(inventory_tensors(layer).values()) == [layer.constant]
     for device_base in (4096, 8192):
-        hooks["reset_modules_runtime_state"]((layer,))
+        reset_modules_runtime_state((layer,))
         assert table.ptrs.tolist() == [device_base, device_base + 32]
         assert table.ptrs is layer.alias[0] is getattr(layer, name + "_ptrs")
         assert table.ptrs.data_ptr() == pointer
@@ -109,7 +102,7 @@ def test_host_table_address_rebuilt_in_place(hooks, monkeypatch, ple, shared):
             assert layer._shared_group is table.group is group
     table.lib.aclrtHostGetDevicePointer = lambda *_: 1
     with pytest.raises(RuntimeError, match="aclrtHostGetDevicePointer"):
-        hooks["reset_modules_runtime_state"]((layer,))
+        reset_modules_runtime_state((layer,))
 
 
 def test_uva_group_change_stops_before_pointer_refresh(hooks, monkeypatch):
@@ -118,7 +111,7 @@ def test_uva_group_change_stops_before_pointer_refresh(hooks, monkeypatch):
     monkeypatch.setitem(hooks, "get_engram_dp_group", lambda: SimpleNamespace(ranks=[0, 2]))
     layer.refresh_device_pointers = Mock()
     with pytest.raises(RuntimeError, match="Engram sharing group changed"):
-        hooks["reset_modules_runtime_state"]((layer,))
+        reset_modules_runtime_state((layer,))
     layer.refresh_device_pointers.assert_not_called()
 
 
@@ -268,7 +261,7 @@ def test_ple_refreshes_etp_for_local_embedding_layers(hooks, monkeypatch):
         None,
     ]
     model.start_layer, model.end_layer = 1, 4
-    hooks["reset_modules_runtime_state"]((model,))
+    reset_modules_runtime_state((model,))
     assert host.parallel_group is device.parallel_group is etp
 
 
@@ -293,7 +286,7 @@ def test_restore_engram_recapture_inputs_and_events(hooks):
     values = torch.ones(3, 4)
     mask = torch.ones(3, dtype=torch.bool)
     model._engram_input_buffers = ({0: values}, mask)
-    hooks["reset_modules_runtime_state"]((model,))
+    reset_modules_runtime_state((model,))
     assert not model._engram_graph_events
     assert model._engram_prepare_stream is prepare_stream
     assert model._engram_capture_stream is capture_stream

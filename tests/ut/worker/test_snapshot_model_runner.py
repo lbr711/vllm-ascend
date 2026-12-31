@@ -1,18 +1,13 @@
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
 
-from vllm_ascend.container_snapshot.model_runner_lifecycle.checkpoint import dump_model_runner
-from vllm_ascend.container_snapshot.model_runner_lifecycle.module_lifecycle import (
+from vllm_ascend.container_snapshot.model_runner import checkpoint, restore
+from vllm_ascend.container_snapshot.model_runner.module_lifecycle import (
     reset_modules_runtime_state,
     restore_model_non_checkpoint_state,
-)
-from vllm_ascend.container_snapshot.model_runner_lifecycle.restore import (
-    _reset_target_and_drafter_modules_after_restore,
-    _restore_model_runner_runtime_state,
-    restore_model_runner,
 )
 
 
@@ -67,17 +62,21 @@ def _make_runner(model, drafter_model):
 
 
 def test_dump_model_runner_dumps_target_and_drafter(tmp_path):
-    runner = _make_runner(torch.nn.Module(), torch.nn.Module())
+    model = torch.nn.Module()
+    drafter_model = torch.nn.Module()
+    runner = _make_runner(model, drafter_model)
 
     with (
-        patch("vllm_ascend.container_snapshot.model_runner_lifecycle.checkpoint.get_tp_group") as tp_group,
-        patch("vllm_ascend.container_snapshot.model_runner_lifecycle.checkpoint.dump_state_dict") as dump,
+        patch.object(checkpoint, "get_tp_group") as tp_group,
+        patch.object(checkpoint, "dump_state_dict") as dump,
     ):
         tp_group.return_value.rank_in_group = 3
-        dump_model_runner(runner, str(tmp_path))
+        checkpoint.dump_model_runner(runner, str(tmp_path))
 
     assert dump.call_count == 2
+    assert dump.call_args_list[0].args[0] is model
     assert str(dump.call_args_list[0].args[1]).endswith("model_ckpt.1tp3.pth")
+    assert dump.call_args_list[1].args[0] is drafter_model
     assert str(dump.call_args_list[1].args[1]).endswith("model_ckpt_drafter.1tp3.pth")
 
 
@@ -87,14 +86,12 @@ def test_restore_model_runner_restores_target_and_drafter(tmp_path):
     runner = _make_runner(model, drafter_model)
 
     with (
-        patch("vllm_ascend.container_snapshot.model_runner_lifecycle.checkpoint.get_tp_group") as tp_group,
-        patch("vllm_ascend.container_snapshot.model_runner_lifecycle.restore._restore_model_checkpoint") as restore_one,
-        patch(
-            "vllm_ascend.container_snapshot.model_runner_lifecycle.restore._restore_model_runner_runtime_state"
-        ) as restore_runtime,
+        patch.object(checkpoint, "get_tp_group") as tp_group,
+        patch.object(restore, "_restore_model_checkpoint") as restore_one,
+        patch.object(restore, "_restore_model_runner_runtime_state") as restore_runtime,
     ):
         tp_group.return_value.rank_in_group = 3
-        restore_model_runner(runner, str(tmp_path))
+        restore.restore_model_runner(runner, str(tmp_path))
 
     assert restore_one.call_count == 2
     assert restore_one.call_args_list[0].args[0] is model
@@ -104,45 +101,45 @@ def test_restore_model_runner_restores_target_and_drafter(tmp_path):
     restore_runtime.assert_called_once_with(runner)
 
 
-def test_restore_model_runner_runtime_state_runs_all_phases():
-    runner = _make_runner(torch.nn.Module(), torch.nn.Module())
-    model = runner.get_model()
-
-    with (
-        patch(
-            "vllm_ascend.container_snapshot.model_runner_lifecycle.restore.restore_runtime_tensors"
-        ) as restore_tensors,
-        patch("vllm_ascend.container_snapshot.model_runner_lifecycle.restore.rebind_rotary_caches") as reload_rope,
-        patch("vllm_ascend.container_snapshot.model_runner_lifecycle.restore.reset_moe_padding_cache") as reset_padding,
-        patch(
-            "vllm_ascend.container_snapshot.model_runner_lifecycle.restore._reset_v2_runner_runtime_state"
-        ) as reset_runner,
-        patch(
-            "vllm_ascend.container_snapshot.model_runner_lifecycle.restore._reset_target_and_drafter_modules_after_restore"
-        ) as reset_modules,
+def test_restore_model_runner_runtime_state_runs_all_phases(monkeypatch):
+    model, draft = torch.nn.Module(), torch.nn.Module()
+    runner = _make_runner(model, draft)
+    phases = Mock()
+    for name in (
+        "restore_runtime_tensors",
+        "rebind_rotary_caches",
+        "reset_moe_padding_cache",
+        "restore_runner_state",
+        "restore_speculator_state",
+        "restore_metadata_builders",
+        "rebuild_kvpp",
+        "reset_modules_runtime_state",
     ):
-        _restore_model_runner_runtime_state(runner)
+        monkeypatch.setattr(restore, name, getattr(phases, name))
 
-    restore_tensors.assert_called_once_with(runner)
-    reload_rope.assert_called_once_with(model)
-    reset_padding.assert_called_once_with()
-    reset_runner.assert_called_once_with(runner)
-    reset_modules.assert_called_once_with(runner)
+    restore._restore_model_runner_runtime_state(runner)
+
+    assert phases.mock_calls == [
+        call.restore_runtime_tensors(runner),
+        call.rebind_rotary_caches(model),
+        call.reset_moe_padding_cache(),
+        call.restore_runner_state(runner),
+        call.restore_speculator_state(runner),
+        call.restore_metadata_builders(runner),
+        call.rebuild_kvpp(runner),
+        call.reset_modules_runtime_state((model, draft)),
+    ]
 
 
-def test_reset_target_and_drafter_modules_after_restore():
+def test_reset_target_and_drafter_modules():
     shared_topk = torch.full((4, 8), 23, dtype=torch.int32)
     model = _TopKHolder(shared_topk)
     model.child = _TopKHolder(shared_topk)
     backend = _BackendSpecificReloadTarget()
     model.backend = _ImplHolder(backend)
     drafter = _TopKHolder(shared_topk)
-    runner = SimpleNamespace(
-        get_model=lambda: model,
-        get_draft_model=lambda: drafter,
-    )
 
-    _reset_target_and_drafter_modules_after_restore(runner)
+    reset_modules_runtime_state((model, drafter))
 
     assert torch.all(shared_topk == -1)
     assert backend.runtime_reset

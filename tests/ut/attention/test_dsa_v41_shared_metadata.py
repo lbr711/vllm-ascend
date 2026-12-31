@@ -13,6 +13,7 @@ from tests.ut.attention.test_dsa_v41_cp import LAYER, PREFIXES, _batch, _build_p
 from tests.ut.attention.test_dsa_v41_cp import builders as pcp_builders
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
+from vllm_ascend.container_snapshot.model_runner.builder_lifecycle import restore_metadata_builders
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 
 builders = pcp_builders
@@ -352,6 +353,31 @@ class TestSharedPCPMetadata:
         assert addresses[0] == addresses[1]
         assert prepare.call_count == 2  # Once per batch, independent of group count.
         assert gather.call_count == 8  # Two tables (cos/sin), two views, two batches.
+
+    @torch.inference_mode()
+    def test_restore_shares_pcp_rope_across_target_builders(self, builders):
+        first = builders(specialized=True)["swa"]
+        second = type(first)(first.kv_cache_spec, first.layer_names, first.vllm_config, torch.device("cpu"))
+        second.prepare_source_rope()
+        dsa_v41_cp.AscendDSAV41PCPMetadataBuilder.prepare_shared_buffers([first, second])
+        runner = SimpleNamespace(
+            speculator=None,
+            model_state=None,
+            pcp_manager=object(),
+            attn_groups=[[SimpleNamespace(metadata_builders=[owner])] for owner in (first, second)],
+        )
+        for _ in range(2):
+            restore_metadata_builders(runner)
+            for global_cache in (False, True):
+                # A different builder may be first to gather on replay.
+                common = SimpleNamespace(num_input_tokens=2, positions=torch.tensor([1, 2]))
+                cos, sin = first._build_pcp_rope_views(common, global_cache=global_cache)
+                common.positions = torch.tensor([3, 4])
+                next_cos, next_sin = second._build_pcp_rope_views(common, global_cache=global_cache)
+                assert cos[LAYER].data_ptr() == next_cos[LAYER].data_ptr()
+                assert sin[LAYER].data_ptr() == next_sin[LAYER].data_ptr()
+                torch.testing.assert_close(cos[LAYER][:, 0, 0, 0], common.positions.float())
+                torch.testing.assert_close(sin[LAYER][:, 0, 0, 0], -common.positions.float())
 
     @pytest.mark.parametrize("vision_layers", [0, 24])
     def test_build_always_specializes_without_opt_in(self, builders, vision_layers):

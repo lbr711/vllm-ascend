@@ -4,7 +4,7 @@ import torch
 
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
-from vllm_ascend.container_snapshot.model_runner_lifecycle.runtime_inventory import (
+from vllm_ascend.container_snapshot.model_runner.runtime_inventory import (
     capture_runtime_tensors,
     restore_runtime_tensors,
 )

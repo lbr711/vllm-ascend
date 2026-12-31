@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise restore against replaced process groups without importing NPU backends."""
 
-from collections.abc import Iterable, Iterator
 from functools import cache, lru_cache
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,14 +10,13 @@ import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from tests.ut.container_snapshot.test_baseline_restore import load_nodes
+from vllm_ascend.container_snapshot.model_runner.module_lifecycle import reset_modules_runtime_state
 
 
 @pytest.mark.parametrize("qkv,gate", [(True, True), (False, True), (True, False), (False, False)])
 def test_kda_projection_groups(qkv, gate):
     ns = {
         "Base": torch.nn.Module,
-        "Iterable": Iterable,
-        "Iterator": Iterator,
         "torch": torch,
         "nn": torch.nn,
         "get_qkv_iproj_tp_group": lambda: tp,
@@ -27,11 +25,6 @@ def test_kda_projection_groups(qkv, gate):
     }
     load_nodes("models/glm5next/kda.py", ["Glm5NextLinearAttention"], ns, {"rebind_parallel_groups"})
     load_nodes("ops/kimi_kda.py", ["AscendKimiK3DeltaAttention"], ns, {"rebind_parallel_groups"})
-    load_nodes(
-        "container_snapshot/model_runner_lifecycle/module_lifecycle.py",
-        ["_iter_modules_and_impls", "reset_modules_runtime_state"],
-        ns,
-    )
     glm = ns["Glm5NextLinearAttention"]()
     glm.projection_tp = SimpleNamespace(group=object()) if qkv else None
     glm.in_proj_qkvbfg_a = SimpleNamespace()
@@ -45,7 +38,7 @@ def test_kda_projection_groups(qkv, gate):
     kimi.g_proj = SimpleNamespace()
     for _ in range(2):
         tp, pcp = object(), object()
-        assert ns["reset_modules_runtime_state"]((glm, kimi, glm)) == 2
+        assert reset_modules_runtime_state((glm, kimi, glm)) == 2
         assert glm.pcp_group is pcp
         assert kimi.pcp_group is None
         if qkv:

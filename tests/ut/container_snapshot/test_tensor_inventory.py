@@ -2,15 +2,8 @@
 """CPU contracts for generic static tensor discovery and in-place restore."""
 
 import ast
-import ctypes
-import fcntl
-import gc
-import importlib.util
 import math
 import os
-import sys
-import time
-from collections.abc import Iterable, Iterator
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,14 +12,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_ascend.container_snapshot import protocols
+from tests.ut.container_snapshot.test_baseline_restore import checkpoint_namespace as load_checkpoint_namespace
+from vllm_ascend.container_snapshot.model_runner import model_inventory as inventory
+from vllm_ascend.container_snapshot.model_runner.module_lifecycle import restore_model_non_checkpoint_state
 
 ROOT = Path(__file__).resolve().parents[3]
-SPEC = importlib.util.spec_from_file_location(
-    "tensor_inventory", ROOT / "vllm_ascend/container_snapshot/model_runner_lifecycle/tensor_inventory.py"
-)
-inventory = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(inventory)
 
 
 @pytest.mark.parametrize("apply_yarn", [False, True])
@@ -80,11 +70,8 @@ def test_rope_inventory_restores_shared_global_tables(tmp_path, monkeypatch, app
 
 
 @pytest.mark.parametrize("captured", [False, True])
-def test_prolog_rebuild_only_for_uncaptured_tensors(captured, monkeypatch):
-    monkeypatch.setitem(
-        sys.modules, "vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory", inventory
-    )
-    ns = {"torch": torch, "nn": torch.nn, "Iterable": Iterable, "Iterator": Iterator, "protocols": protocols}
+def test_prolog_rebuild_only_for_uncaptured_tensors(captured):
+    ns = {"torch": torch, "nn": torch.nn}
     source = ROOT / "vllm_ascend/attention/mla_v1.py"
     tree = ast.parse(source.read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendMLAImpl")
@@ -92,14 +79,6 @@ def test_prolog_rebuild_only_for_uncaptured_tensors(captured, monkeypatch):
     cls.decorator_list = []
     cls.body = [n for n in cls.body if getattr(n, "name", "") == "refresh_lazy_tensors"]
     tree.body = [cls]
-    exec(compile(tree, str(source), "exec"), ns)
-    source = ROOT / "vllm_ascend/container_snapshot/model_runner_lifecycle/module_lifecycle.py"
-    tree = ast.parse(source.read_text())
-    tree.body = [
-        n
-        for n in tree.body
-        if getattr(n, "name", "") in ("_iter_modules_and_impls", "restore_model_non_checkpoint_state")
-    ]
     exec(compile(tree, str(source), "exec"), ns)
     model = torch.nn.Module()
     model.impl = ns["AscendMLAImpl"]()
@@ -110,7 +89,7 @@ def test_prolog_rebuild_only_for_uncaptured_tensors(captured, monkeypatch):
         impl._prolog_v3_weights = {"weight": torch.ones(2), "num_heads": 1}
     impl._refresh_prolog_v3_weights = Mock()
     for _ in range(2):
-        ns["restore_model_non_checkpoint_state"](model)
+        restore_model_non_checkpoint_state(model)
     assert impl._refresh_prolog_v3_weights.call_count == (0 if captured else 2)
 
 
@@ -192,32 +171,15 @@ def test_inventory_does_not_evaluate_properties():
 
 
 def checkpoint_namespace(monkeypatch):
-    monkeypatch.setitem(
-        sys.modules, "vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory", inventory
-    )
     monkeypatch.setattr(torch, "npu", Mock(), raising=False)
-    source = ROOT / "vllm_ascend/container_snapshot/model_runner_lifecycle/module_lifecycle.py"
-    tree = ast.parse(source.read_text())
-    names = ("dump_state_dict", "restore_state_dict", "_restore_state_dict")
-    tree.body = [node for node in tree.body if getattr(node, "name", "") in names]
     copies = []
 
     def copy(dst, src):
         copies.append(dst.data_ptr())
         dst.copy_(src)
 
-    namespace = dict(
-        torch=torch,
-        nn=torch.nn,
-        os=os,
-        fcntl=fcntl,
-        gc=gc,
-        ctypes=ctypes,
-        time=time,
-        logger=Mock(),
-        copy_checkpoint_tensor=copy,
-    )
-    exec(compile(tree, str(source), "exec"), namespace)
+    namespace = load_checkpoint_namespace()
+    namespace.update(torch=torch, copy_checkpoint_tensor=copy)
     return namespace, copies
 
 
@@ -396,7 +358,7 @@ def test_w8a8_derived_state_survives_deleted_sources(tmp_path, monkeypatch, expe
 def test_no_explicit_persistence_helpers_remain():
     for path in (ROOT / "vllm_ascend").rglob("*.py"):
         assert "tensor_persistence import" not in path.read_text(), path
-    assert not (ROOT / "vllm_ascend/container_snapshot/model_runner_lifecycle/tensor_persistence.py").exists()
+    assert not (ROOT / "vllm_ascend/container_snapshot/model_runner/tensor_persistence.py").exists()
 
 
 def test_expert_map_inventory_preserves_manager_aliases(tmp_path, monkeypatch):
@@ -437,16 +399,8 @@ def test_expert_map_inventory_preserves_manager_aliases(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_worker_captures_target_and_draft_only_when_enabled(monkeypatch, enabled):
+def test_worker_captures_target_and_draft_only_when_enabled(enabled):
     target, draft = model_with_tensors(), model_with_tensors()
-    monkeypatch.setitem(
-        sys.modules, "vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory", inventory
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm_ascend.container_snapshot.model_runner_lifecycle.module_lifecycle",
-        SimpleNamespace(get_drafter_model=lambda runner: draft),
-    )
     tree = ast.parse((ROOT / "vllm_ascend/worker/worker.py").read_text())
     method = next(
         method
@@ -469,7 +423,7 @@ def test_worker_captures_target_and_draft_only_when_enabled(monkeypatch, enabled
             weight_transfer_config=None,
         ),
         worker_sentinel=None,
-        model_runner=SimpleNamespace(load_model=Mock(), get_model=lambda: target),
+        model_runner=SimpleNamespace(load_model=Mock(), get_model=lambda: target, get_draft_model=lambda: draft),
     )
     namespace["load_model"](worker)
     worker.model_runner.load_model.assert_called_once()

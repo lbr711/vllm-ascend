@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch_npu
 
-from vllm_ascend.container_snapshot.model_runner_lifecycle.module_lifecycle import dump_state_dict, restore_state_dict
+from vllm_ascend.container_snapshot.model_runner.checkpoint import dump_state_dict, restore_state_dict
 from vllm_ascend.quantization.nz import fp4_nz_for_dtype
 from vllm_ascend.utils import is_950
 

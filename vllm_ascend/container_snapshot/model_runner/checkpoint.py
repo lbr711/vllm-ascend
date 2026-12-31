@@ -1,29 +1,95 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Checkpoint and restore model module state."""
+"""Save and restore per-rank model checkpoints, including shared Engram weights."""
 
 import ctypes
 import fcntl
 import gc
 import os
 import time
-from collections.abc import Iterable, Iterator
 
 import torch
 import torch.nn as nn
+from vllm.distributed.parallel_state import get_pcp_group, get_pp_group, get_tp_group
 from vllm.logger import logger
 
-from vllm_ascend.container_snapshot import protocols
-from vllm_ascend.container_snapshot.model_runner_lifecycle.h2d_copy import copy_checkpoint_tensor
+from vllm_ascend.container_snapshot.model_runner.model_inventory import inventory_state, validate_inventory
+from vllm_ascend.container_snapshot.model_runner.utils.h2d_copy import copy_checkpoint_tensor
+
+
+def model_checkpoint_path(runner, path: str, *, drafter: bool = False) -> str:
+    parallel = runner.vllm_config.parallel_config
+    tp_size = parallel.tensor_parallel_size
+    model_name = runner.vllm_config.model_config.model.rstrip("/").rsplit("/", 1)[-1]
+    directory = f"{model_name}_dp{runner.dp_size}_tp{tp_size}"
+    rank_in_group = get_tp_group().rank_in_group
+    rank = f"{runner.dp_rank}tp{rank_in_group}"
+    if parallel.pipeline_parallel_size > 1:
+        directory += f"_pp{parallel.pipeline_parallel_size}"
+        rank += f"pp{get_pp_group().rank_in_group}"
+    if parallel.prefill_context_parallel_size > 1:
+        directory += f"_pcp{parallel.prefill_context_parallel_size}"
+        rank += f"pcp{get_pcp_group().rank_in_group}"
+    prefix = "model_ckpt_drafter" if drafter else "model_ckpt"
+    return os.path.join(path, "snapshot_weight", directory, f"{prefix}.{rank}.pth")
+
+
+def dump_model_runner(runner, path: str = "/mnt") -> None:
+    model_path = model_checkpoint_path(runner, path)
+    os.makedirs(os.path.dirname(model_path), exist_ok=True)
+    dump_state_dict(runner.get_model(), model_path)
+    # The drafter owns a separate model and derived tensors, so it cannot share
+    # the target model's checkpoint file.
+    drafter_model = runner.get_draft_model()
+    if drafter_model is not None:
+        dump_state_dict(
+            drafter_model,
+            model_checkpoint_path(runner, path, drafter=True),
+        )
+
+
+def checkpoint_state(model: nn.Module) -> dict:
+    """Exclude shared host weights from peer files, not from the live state_dict."""
+    state = model.state_dict()
+    shared = model._snapshot_shared_engram
+    checkpoint = {"state_dict": state, "inventory": inventory_state(model)}
+    if shared is not None and shared.rank_in_group != 0:
+        for name in shared.names:
+            del state[name]
+        checkpoint["omitted_shared_parameters"] = shared.names
+    return checkpoint
+
+
+def validate_checkpoint(model: nn.Module, checkpoint: dict, path: str) -> dict:
+    """Check reused files against the live shard, including changes in local DP ownership."""
+    if "inventory" not in checkpoint or "state_dict" not in checkpoint:
+        raise ValueError(f"Checkpoint lacks tensor inventory; regenerate it in a new directory: {path}")
+    shared = model._snapshot_shared_engram
+    state = checkpoint["state_dict"]
+    if "omitted_shared_parameters" in checkpoint:
+        omitted = checkpoint["omitted_shared_parameters"]
+        if (
+            shared is None
+            or shared.rank_in_group == 0
+            or omitted != shared.names
+            or not state.keys().isdisjoint(omitted)
+        ):
+            raise ValueError(f"Checkpoint shared parameter ownership changed; regenerate it in a new directory: {path}")
+    elif shared is not None:
+        for name in shared.names:
+            param = model.get_parameter(name)
+            if (
+                name not in state
+                or state[name].device.type != "cpu"
+                or state[name].shape != param.shape
+                or state[name].dtype != param.dtype
+            ):
+                raise ValueError(f"Missing or incompatible shared parameter {name}: {path}")
+    return validate_inventory(model, checkpoint["inventory"])
 
 
 def dump_state_dict(model: nn.Module, path: str) -> None:
     has_inventory = hasattr(model, "_snapshot_tensor_paths")
-    if has_inventory:
-        from vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory import (
-            checkpoint_state,
-            validate_checkpoint,
-        )
 
     # Keep the lock file: unlinking it could let writers lock different inodes.
     with open(f"{path}.lock", "a") as lock:
@@ -90,8 +156,6 @@ def restore_state_dict(model: nn.Module, path: str, label: str) -> None:
 
 def _restore_state_dict(model: nn.Module, path: str, label: str) -> None:
     has_inventory = hasattr(model, "_snapshot_tensor_paths")
-    if has_inventory:
-        from vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory import validate_checkpoint
 
     if not os.path.exists(path):
         logger.error(
@@ -134,77 +198,3 @@ def _restore_state_dict(model: nn.Module, path: str, label: str) -> None:
         len(state_dict),
         time.time() - start,
     )
-
-
-def get_drafter_model(runner) -> nn.Module | None:
-    """Return the target runner's separately owned draft model, if any."""
-    return runner.get_draft_model()
-
-
-def _iter_modules_and_impls(models: Iterable[nn.Module | None]) -> Iterator[object]:
-    """Yield each model module followed by its backend implementation."""
-    visited_ids: set[int] = set()
-    for model in models:
-        if model is None:
-            continue
-        for module in model.modules():
-            for item in (module, getattr(module, "impl", None)):
-                if item is None or id(item) in visited_ids:
-                    continue
-                visited_ids.add(id(item))
-                yield item
-
-
-@torch.inference_mode()
-def reset_modules_runtime_state(models: Iterable[nn.Module | None]) -> int:
-    """Reset runtime state held by target and drafter model modules.
-
-    Hooks on a module and its backend implementation are dispatched centrally.
-    Shared objects are reset only once. Lazy buffers created in an inference
-    forward must also be updated under inference mode during restore.
-    """
-    reset_count = 0
-    for item in _iter_modules_and_impls(models):
-        # Cache storage belongs to the layer; its layout belongs to the backend.
-        # Dispatch once per owning layer, not once per shared implementation.
-        impl = getattr(item, "impl", None)
-        if isinstance(impl, protocols.SupportsKVCacheConstantRefresh):
-            impl.refresh_kv_cache_constants(item)
-
-        # Count an owner once even if several of its resources need refreshing.
-        updated = False
-        if isinstance(item, protocols.SupportsParallelGroupRebind):
-            item.rebind_parallel_groups()
-            updated = True
-        if isinstance(item, protocols.SupportsDevicePointerRefresh):
-            item.refresh_device_pointers()
-            updated = True
-        if isinstance(item, protocols.SupportsInferenceStateReset):
-            item.reset_inference_state()
-            updated = True
-        reset_count += updated
-    return reset_count
-
-
-@torch.inference_mode()
-def restore_model_non_checkpoint_state(model: nn.Module) -> None:
-    """Restore model-owned constants and lazy tensors after checkpoint loading.
-
-    Constants hooks also repair external cache references. Lazy tensor hooks
-    receive checkpoint coverage so they do not rebuild already restored values.
-    Request state and native resources are handled by their own lifecycle.
-    """
-    restored_tensor_ids = {id(t) for t in model.parameters()}
-    for module in model.modules():
-        restored_tensor_ids.update(
-            id(t) for name, t in module._buffers.items() if name not in module._non_persistent_buffers_set
-        )
-    if hasattr(model, "_snapshot_tensor_paths"):
-        from vllm_ascend.container_snapshot.model_runner_lifecycle.tensor_inventory import inventory_tensors
-
-        restored_tensor_ids.update(id(t) for t in inventory_tensors(model).values())
-    for item in _iter_modules_and_impls((model,)):
-        if isinstance(item, protocols.SupportsConstantRefresh):
-            item.refresh_constants()
-        if isinstance(item, protocols.SupportsLazyTensorRefresh):
-            item.refresh_lazy_tensors(skip_tensor_ids=restored_tensor_ids)

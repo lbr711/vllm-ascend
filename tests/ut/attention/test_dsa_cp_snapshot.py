@@ -7,8 +7,7 @@ import torch
 from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPImpl, AscendDSAPCPMetadataBuilder
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import SMLA_DEFAULT_SINK_VALUE, AscendSFAImpl, AscendSFAMetadataBuilder
-from vllm_ascend.container_snapshot.model_runner_lifecycle.restore import _reset_metadata_builders
-from vllm_ascend.container_snapshot.model_runner_lifecycle.runtime_inventory import metadata_builders
+from vllm_ascend.container_snapshot.model_runner.builder_lifecycle import restore_metadata_builders
 
 
 def test_smla_sinks_restored_in_place():
@@ -33,9 +32,9 @@ def test_pcp_builder_restores_local_and_global_metadata():
     builder = AscendDSAPCPMetadataBuilder.__new__(AscendDSAPCPMetadataBuilder)
     builder._global_metadata_builder = SimpleNamespace(reset_inference_state=Mock())
     group = SimpleNamespace(metadata_builders=[builder, builder])
-    runner = SimpleNamespace(attn_groups=[[group]], speculator=None, model_state=None)
+    runner = SimpleNamespace(attn_groups=[[group]], speculator=None, model_state=None, pcp_manager=None)
     with patch.object(AscendDSAMetadataBuilder, "reset_inference_state") as local:
-        _reset_metadata_builders(list(metadata_builders(runner)))
+        restore_metadata_builders(runner)
     local.assert_called_once_with()
     builder._global_metadata_builder.reset_inference_state.assert_called_once_with()
 

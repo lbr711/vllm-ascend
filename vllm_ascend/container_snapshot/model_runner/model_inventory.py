@@ -11,6 +11,11 @@ from typing import NamedTuple
 import torch
 from torch import nn
 
+from vllm_ascend.container_snapshot.model_runner.utils.tensor_inventory import (
+    pack_tensor_inventory,
+    validate_tensor_inventory,
+)
+
 
 class _SharedEngram(NamedTuple):
     ranks: tuple[int, ...]
@@ -99,80 +104,11 @@ def inventory_tensors(model: nn.Module) -> dict:
     return tensors
 
 
-def checkpoint_state(model: nn.Module) -> dict:
-    """Exclude shared host weights from peer files, not from the live state_dict."""
-    state = model.state_dict()
-    shared = model._snapshot_shared_engram
-    checkpoint = {"state_dict": state, "inventory": inventory_state(model)}
-    if shared is not None and shared.rank_in_group != 0:
-        for name in shared.names:
-            del state[name]
-        checkpoint["omitted_shared_parameters"] = shared.names
-    return checkpoint
-
-
-def validate_checkpoint(model: nn.Module, checkpoint: dict, path: str) -> dict:
-    """Check reused files against the live shard, including changes in local DP ownership."""
-    if "inventory" not in checkpoint or "state_dict" not in checkpoint:
-        raise ValueError(f"Checkpoint lacks tensor inventory; regenerate it in a new directory: {path}")
-    shared = model._snapshot_shared_engram
-    state = checkpoint["state_dict"]
-    if "omitted_shared_parameters" in checkpoint:
-        omitted = checkpoint["omitted_shared_parameters"]
-        if (
-            shared is None
-            or shared.rank_in_group == 0
-            or omitted != shared.names
-            or not state.keys().isdisjoint(omitted)
-        ):
-            raise ValueError(f"Checkpoint shared parameter ownership changed; regenerate it in a new directory: {path}")
-    elif shared is not None:
-        for name in shared.names:
-            param = model.get_parameter(name)
-            if (
-                name not in state
-                or state[name].device.type != "cpu"
-                or state[name].shape != param.shape
-                or state[name].dtype != param.dtype
-            ):
-                raise ValueError(f"Missing or incompatible shared parameter {name}: {path}")
-    return validate_inventory(model, checkpoint["inventory"])
-
-
 def inventory_state(model: nn.Module) -> dict:
     """Produce a weights-only-loadable payload with explicit alias information."""
     return pack_tensor_inventory(inventory_tensors(model))
 
 
-def pack_tensor_inventory(live: dict) -> dict:
-    tensors, aliases, seen = {}, {}, {}
-    for path, tensor in live.items():
-        if id(tensor) in seen:
-            aliases[path] = seen[id(tensor)]
-        else:
-            seen[id(tensor)] = path
-            tensors[path] = tensor.detach()
-    return {"version": 1, "tensors": tensors, "aliases": aliases}
-
-
 def validate_inventory(model: nn.Module, state: dict) -> dict:
     """Reject incompatible checkpoints before changing any tensor contents."""
     return validate_tensor_inventory(inventory_tensors(model), state)
-
-
-def validate_tensor_inventory(live: dict, state: dict) -> dict:
-    if state["version"] != 1:
-        raise ValueError("Unsupported snapshot tensor inventory version")
-    saved = state["tensors"]
-    aliases = state["aliases"]
-    if mismatch := live.keys() ^ (saved.keys() | aliases.keys()):
-        raise ValueError(f"Snapshot tensor inventory differs at {next(iter(mismatch))}")
-    for path, source in aliases.items():
-        if source not in saved or live[path] is not live[source]:
-            raise ValueError(f"Snapshot tensor alias mismatch: {path}")
-    if len({id(live[path]) for path in saved}) != len(saved):
-        raise ValueError("Previously independent snapshot tensors now alias each other")
-    for path, tensor in saved.items():
-        if live[path].shape != tensor.shape or live[path].dtype != tensor.dtype:
-            raise ValueError(f"Snapshot tensor shape/dtype mismatch: {path}")
-    return {path: live[path] for path in saved}
