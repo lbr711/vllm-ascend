@@ -242,7 +242,6 @@ def test_v2_restore_uses_current_pcp_factory_contract():
     assert not runner.draft_tokens_handler._draft_tokens_by_req
     assert runner.draft_tokens_handler._deferred_req_ids is None
     assert not runner.draft_tokens_handler._copy_pending
-    runner.model_state.device_metadata.reset_after_recovery.assert_called_once_with()
     assert not positions.any() and positions.data_ptr() == pointer
     assert not runner.input_buffers.seq_lens_cpu.any()
     assert not runner.num_computed_tokens_cpu.any()

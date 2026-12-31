@@ -238,8 +238,6 @@ def _reset_v2_runner_runtime_state(runner) -> None:
     drafts._draft_tokens_by_req.clear()
     drafts._deferred_req_ids = None
     drafts._copy_pending = False
-    if runner.model_state.device_metadata is not None:
-        runner.model_state.device_metadata.reset_after_recovery()
 
     # PCP stores local block-table pointer arrays and per-batch restore indices.
     # Reuse its cold-start constructor, then reconnect the shared consumers.
